@@ -65,6 +65,20 @@ function runScript(scriptPath, args = [], extraEnv = {}) {
   assert.deepEqual(job.permissions, { contents: 'read' });
   assert.equal(job['runs-on'], 'ubuntu-latest');
 
+  const fetchStep = (job.steps || []).find(
+    (step) => step && step.with && step.with.repository === 'duikindiesee/kooker-workflows',
+  );
+  assert.ok(fetchStep, 'docs-lint.yml must include kooker-workflows checkout step');
+  assert.equal(
+    fetchStep.with.ref,
+    "${{ inputs.workflows-ref != '' && inputs.workflows-ref || 'devmain' }}",
+    "docs-lint.yml checkout step must default to 'devmain'",
+  );
+  assert.ok(
+    !/github\.workflow_sha/.test(fetchStep.with.ref) && !/github\.sha/.test(fetchStep.with.ref),
+    'docs-lint.yml checkout step must never use github.workflow_sha or github.sha in with.ref',
+  );
+
   assert.match(wfRaw, /mermaid@11\.17\.2 jsdom/);
   assert.match(wfRaw, /--no-save --no-package-lock --ignore-scripts/);
   assert.match(wfRaw, /rm -rf -- \.kooker-workflows-docs-lint/);

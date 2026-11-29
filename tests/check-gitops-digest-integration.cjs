@@ -1049,10 +1049,14 @@ function runConsumerTestCase({
   }
 
   let effectiveCliPath = UPDATE_CLI_PATH;
+  let hookEnvOverride = {};
   if (fixtureHook) {
     const hookResult = fixtureHook({ tmpDir, targetDir, kustomizePath, infraDir: path.join(tmpDir, 'infra') });
     if (hookResult && hookResult.cliPath) {
       effectiveCliPath = hookResult.cliPath;
+    }
+    if (hookResult && hookResult.envOverride) {
+      hookEnvOverride = hookResult.envOverride;
     }
   }
   if (cliPathOverride) {
@@ -1174,6 +1178,10 @@ fi
 `;
   fs.writeFileSync(path.join(binDir, path.basename(KUSTOMIZE_TOOL.cmd)), adapterCode, { mode: 0o755 });
 
+  const resolvedEnvOverride = typeof envOverride === 'function'
+    ? envOverride({ tmpDir, targetDir, kustomizePath, infraDir: path.join(tmpDir, 'infra') })
+    : envOverride;
+
   const env = {
     ...process.env,
     PATH: `${binDir}:${process.env.PATH}`,
@@ -1185,7 +1193,8 @@ fi
     NEW_DIGEST: 'sha256:' + 'a'.repeat(64),
     NEW_TAG: '1.14.0',
     INFRA_DIR: path.join(tmpDir, 'infra'),
-    ...envOverride
+    ...resolvedEnvOverride,
+    ...hookEnvOverride
   };
 
   const tStart = process.hrtime.bigint();
@@ -1854,10 +1863,7 @@ runConsumerTestCase({
     fs.mkdirSync(toolboxDir, { recursive: true });
     fs.symlinkSync('/bin/sh', path.join(toolboxDir, 'sh'));
     fs.symlinkSync(process.execPath, path.join(toolboxDir, 'node'));
-  },
-  envOverride: {
-    // Overridden PATH pointing exclusively to restricted toolbox
-    PATH: '/bin:/usr/bin'
+    return { envOverride: { PATH: toolboxDir } };
   },
   expectedExit: 1,
   expectedErr: 'ENOENT',
