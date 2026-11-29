@@ -1,6 +1,6 @@
 # Security Architecture — `kooker-workflows`
 
-This document describes the trust boundaries, reusable workflow execution journeys, and security controls enforced across all 12 GitHub Actions workflows and helper scripts in `kooker-workflows`.
+This document describes the trust boundaries, reusable workflow execution journeys, and security controls enforced across all 14 GitHub Actions workflows and helper scripts in `kooker-workflows`.
 
 See also: [Documentation Index](README.md) · [Specifications Index](specs/README.md)
 
@@ -12,14 +12,14 @@ See also: [Documentation Index](README.md) · [Specifications Index](specs/READM
 flowchart TB
   subgraph CallerZone["Caller Repositories (Untrusted Inputs / PR Refs)"]
     CR["Service Repos<br/>(Maven / Node / Android / Infra)"]
-    PR["Pull Requests & Push Commits<br/>(inputs.*, head_commit.message, pom.xml, *.sql)"]
+    PR["Pull Requests & Push Commits<br/>(inputs.*, head_commit.message, pom.xml, *.sql, *.md)"]
   end
 
   subgraph WorkflowLibrary["kooker-workflows (Public Reusable Library, SHA-Pinned)"]
-    GATES["PR Compliance Gates<br/>jdk25-baseline-guard.yml<br/>flyway-lint.yml<br/>swagger-enforce.yml"]
+    GATES["PR Compliance Gates<br/>jdk25-baseline-guard.yml<br/>flyway-lint.yml<br/>swagger-enforce.yml<br/>docs-lint.yml"]
     RELEASE["Release & Bump Workflows<br/>node-version-bump.yml<br/>maven-version-bump.yml<br/>android-version-bump.yml<br/>auto-version.yml"]
     GITOPS["GitOps & Ops Workflows<br/>gitops-sync.yml<br/>ghcr-retention.yml<br/>neo4j-delta-cache.yml<br/>grafana-dashboards.yml"]
-    SELFTEST["CI Self-Test Gate<br/>self-test.yml + actionlint"]
+    SELFTEST["CI Self-Test Gate<br/>self-test.yml + docs-lint-self.yml + actionlint"]
   end
 
   subgraph RunnerBoundary["Self-Hosted Runner Trust Boundary (kooker1-org / windows-latest)"]
@@ -173,6 +173,27 @@ sequenceDiagram
   Neo4j->>Neo4j: POST Cypher via 0600 curl --config auth & fail closed on HTTP >= 300 or errors
   Neo4j->>Neo4j: Always cleanup temporary workspace
 ```
+
+### 2.5 Documentation, Mermaid & Public-Safety Lint Journey (`docs-lint.yml` · `docs-lint-self.yml`)
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant Caller as Caller Repository / docs-lint-self.yml
+  participant DocsLint as docs-lint.yml (workflow_call)
+  participant Temp as RUNNER_TEMP/docs-lint-XXXXXX
+  participant Scripts as lint-docs.mjs / public-safety.mjs
+
+  Caller->>DocsLint: workflow_call(node-version, check-*, exclude-paths)
+  DocsLint->>DocsLint: Bind inputs via env: & validate node-version / workflows-ref / exclude-paths
+  DocsLint->>DocsLint: Checkout caller repo & sparse-checkout scripts/ (persist-credentials: false)
+  DocsLint->>Temp: Copy scripts/, remove .kooker-workflows-docs-lint, install mermaid@11.17.2 + jsdom (--ignore-scripts)
+  DocsLint->>Scripts: Execute lint-docs.mjs (strict Mermaid render, links/anchors, index completeness)
+  DocsLint->>Scripts: Execute public-safety.mjs (IPs, private paths, .local domains, secrets)
+  DocsLint->>Temp: Always clean up $LINT_TMP via prefix-guarded rm -rf
+```
+
+See [Specification 004](specs/004-documentation-and-safety-lint-contract.md) for the full component and isolation contract.
 
 ---
 

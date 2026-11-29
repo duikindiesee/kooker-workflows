@@ -123,7 +123,7 @@ One PR per repository (or one small batch of closely related repositories) to ad
 ```yaml
 jobs:
   jdk25-guard:
-    uses: duikindiesee/kooker-workflows/.github/workflows/jdk25-baseline-guard.yml@main
+    uses: duikindiesee/kooker-workflows/.github/workflows/jdk25-baseline-guard.yml@<commit-sha>
 
   build:
     needs: jdk25-guard

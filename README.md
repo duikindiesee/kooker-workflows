@@ -14,12 +14,12 @@ Reusable GitHub Actions workflows for the [Kooker](https://github.com/duikindies
 
 - [Documentation Index](docs/README.md)
 - [Security Architecture & Mermaid UML Diagrams](docs/security-architecture.md)
-- [Specifications Index](docs/specs/README.md) (`001` Security Contract · `002` Swagger & Compliance Gates · `003` Release & GitOps Sync)
+- [Specifications Index](docs/specs/README.md) (`001` Security Contract · `002` Swagger & Compliance Gates · `003` Release & GitOps Sync · `004` Docs & Safety Lint)
 - [JDK 25 Maven Baseline Adoption Manifest](docs/jdk25-baseline-adoption.md)
 
 ---
 
-## Workflows (12)
+## Workflows (14)
 
 ### `maven-version-bump.yml` — Maven / Spring Boot version bump
 
@@ -35,7 +35,7 @@ Bumps `pom.xml` (and `postman/specs/openapi.yaml` if present) via a dual-identit
 Loop prevention: commits starting with `chore(release):` are skipped.
 
 **Inputs:** `java-version` (optional, default `'25'`)  
-**Secrets:** `MAVEN_PUBLISH_TOKEN` (GitHub Packages), `GITOPS_APPROVER_TOKEN` (separate PR approver), `GITHUB_TOKEN`  
+**Secrets:** `MAVEN_PUBLISH_TOKEN` (GitHub Packages for `setup-java`), `GITHUB_TOKEN` (PR creation, auto-merge, and GitHub Release creation), `GITOPS_APPROVER_TOKEN` (separate PR approver) — requires `secrets: inherit` (no explicit `on.workflow_call.secrets:` block)  
 **Outputs:** `new-version`, `bumped`
 
 ```yaml
@@ -66,7 +66,7 @@ jobs:
 
 ### `android-version-bump.yml` — Android version bump
 
-Bumps `versionName` and `versionCode` in `{app-dir}/app/build.gradle` based on Conventional Commits (`MAJOR×100 + MINOR×10 + PATCH`).
+Bumps `versionName` and `versionCode` in `{app-dir}/app/build.gradle` based on Conventional Commits (`MAJOR×100 + MINOR×10 + PATCH`). Commits prefixed with `chore:`, `docs:`, `ci:`, `refactor:`, or `test:` result in **no bump** (`bumped='false'`).
 
 **Inputs:**
 
@@ -74,6 +74,7 @@ Bumps `versionName` and `versionCode` in `{app-dir}/app/build.gradle` based on C
 |---|---|---|
 | `app-dir` | ✅ | Clean relative subdirectory containing the Android project |
 
+**Secrets:** `GITHUB_TOKEN` (via `secrets: inherit`)  
 **Outputs:** `new-version`, `new-version-code`, `bumped`
 
 ```yaml
@@ -133,12 +134,13 @@ Fails a pull request before any build/package/release work begins when an in-sco
 | `workflows-ref` | ❌ | `''` (`github.workflow_sha`) | `kooker-workflows` ref to source the guard script from |
 
 **Outputs:** `result` (`'pass'` / `'fail'`)  
-**Secrets:** `MAVEN_PUBLISH_TOKEN` (optional; used for effective-POM resolution against GitHub Packages)
+**Secrets:** `MAVEN_PUBLISH_TOKEN` (optional via `secrets: inherit`; used when Layer 2 `mvn help:evaluate` resolves `kooker-parent-build` from GitHub Packages)
 
 ```yaml
 jobs:
   jdk25-guard:
     uses: duikindiesee/kooker-workflows/.github/workflows/jdk25-baseline-guard.yml@<commit-sha>
+    secrets: inherit
 ```
 
 ---
@@ -153,6 +155,7 @@ Tags the repo with a semver version on merge and creates a GitHub Release. Disti
 |---|---|---|---|
 | `has-db-changes` | ❌ | `'false'` | Pass `'true'` / `'false'` output of `flyway-lint` |
 
+**Secrets:** `GITHUB_TOKEN` (via `secrets: inherit`)  
 **Outputs:** `version`
 
 ```yaml
@@ -217,7 +220,18 @@ Automates container image promotion into `kooker-infra` via pull requests. Enfor
 | `kustomize_path` | ✅ | — | Relative path within `kooker-infra` to overlay directory |
 | `target_branch` | ❌ | `main` | Base branch of the deploy PR in `kooker-infra` |
 
-**Secrets:** `MAVEN_PUBLISH_TOKEN` (PR author), `GITOPS_APPROVER_TOKEN` (PR approver)
+**Secrets:** `MAVEN_PUBLISH_TOKEN` (PR author), `GITOPS_APPROVER_TOKEN` (PR approver) — requires `secrets: inherit` (no explicit `on.workflow_call.secrets:` block)
+
+```yaml
+jobs:
+  gitops-sync:
+    uses: duikindiesee/kooker-workflows/.github/workflows/gitops-sync.yml@<commit-sha>
+    with:
+      image_name: ghcr.io/duikindiesee/my-service
+      new_tag: ${{ needs.build.outputs.tag }}
+      kustomize_path: manifests/overlays/develop/my-service
+    secrets: inherit
+```
 
 #### Digest Binding Acceptance Matrix (`D01`–`D22`)
 
@@ -243,9 +257,51 @@ Fail-closed Windows (`pwsh`) wrapper validating `KOOKER_GRAFANA_PAT` and non-sym
 
 ---
 
+### `docs-lint.yml` — Documentation, Mermaid & public-safety lint
+
+Reusable gate validating Mermaid `11.17.2` + JSDOM (`securityLevel: 'strict'`) parse & render, relative Markdown links & GitHub heading anchors, `docs/README.md` & `docs/specs/README.md` index completeness, and public-safety rules via standalone zero-dependency scripts (`scripts/lint-docs.mjs` and `scripts/public-safety.mjs`). Installs `mermaid@11.17.2` and `jsdom` into an isolated `RUNNER_TEMP` directory with `--ignore-scripts` so non-Node repositories remain clean without root `package.json` files.
+
+**Inputs:**
+
+| Input | Required | Default | Description |
+|---|---|---|---|
+| `node-version` | ❌ | `'22'` | Node.js major version (`>= 20`) |
+| `check-mermaid` | ❌ | `true` | Parse and render every `mermaid` fenced block |
+| `check-links` | ❌ | `true` | Validate relative links, anchors, and reject `file://`/OS paths |
+| `check-indexes` | ❌ | `true` | Verify `docs/README.md` and `docs/specs/README.md` coverage |
+| `check-public-safety` | ❌ | `true` | Run `scripts/public-safety.mjs` scan |
+| `run-repo-validate` | ❌ | `false` | Run caller `npm run validate` / `npm run public-safety` if defined |
+| `exclude-paths` | ❌ | `''` | Comma-separated relative paths/prefixes to exclude |
+| `workflows-ref` | ❌ | `''` | `kooker-workflows` ref for shared lint scripts |
+
+```yaml
+jobs:
+  docs-lint:
+    permissions:
+      contents: read
+    uses: duikindiesee/kooker-workflows/.github/workflows/docs-lint.yml@<commit-sha>
+    with:
+      node-version: '22'
+```
+
+**Local CLI usage:**
+
+```sh
+DOCS_LINT_NODE_MODULES=/path/to/node_modules DOCS_LINT_REQUIRE_MERMAID=true node scripts/lint-docs.mjs --root .
+node scripts/public-safety.mjs --root .
+```
+
+---
+
+### `docs-lint-self.yml` — Self-lint trigger for `kooker-workflows`
+
+Runs on every push and pull request (`permissions: contents: read`) and calls `./.github/workflows/docs-lint.yml` directly to verify all documentation, Mermaid diagrams, links, indexes, and public-safety checks on the PR's own scripts and workflows.
+
+---
+
 ### `self-test.yml` — Repository self-test & lint gate
 
-Runs on every push and pull request (`permissions: contents: read`), installs pinned test dependencies with `--ignore-scripts`, executes all `tests/*.test.sh` and `tests/*.cjs` suites, and runs `rhysd/actionlint:1.7.7`.
+Runs on every push and pull request (`permissions: contents: read`), installs pinned test dependencies with `--ignore-scripts`, executes all 16 `tests/*.test.sh` and `tests/*.cjs` suites (including `tests/check-docs-lint.test.cjs`), and runs `rhysd/actionlint:1.7.7`.
 
 ---
 

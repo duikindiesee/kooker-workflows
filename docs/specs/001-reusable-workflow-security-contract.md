@@ -1,7 +1,7 @@
 # Specification 001 — Reusable Workflow Security Contract
 
 **Status:** ACTIVE  
-**Scope:** All 12 workflows in `.github/workflows/*.yml`, `.github/actionlint.yaml`, `.gitattributes`, and self-tests (`tests/check-workflow-security.test.cjs`).
+**Scope:** All 14 workflows in `.github/workflows/*.yml`, `.github/actionlint.yaml`, `.gitattributes`, and self-tests (`tests/check-workflow-security.test.cjs`).
 
 ## 1. Least-Privilege Token Permissions
 - Every workflow MUST declare `permissions: {}` at top level so unprivileged defaults apply across all jobs.
@@ -9,7 +9,7 @@
 - Organization default `GITHUB_TOKEN` permissions MUST be restricted to **Read repository contents and packages**; workflows declare their own minimal scopes.
 
 ## 2. Action & Checkout Supply-Chain Pinning
-- Every `uses:` reference MUST be pinned to an immutable 40-character lowercase commit SHA (`<owner>/<repo>@<40-hex> # vX.Y.Z`).
+- Every `uses:` reference MUST be pinned to an immutable 40-character lowercase commit SHA (`<owner>/<repo>@<40-hex> # vX.Y.Z`), except intra-repository reusable caller jobs (`jobs.<id>.uses: ./.github/workflows/<name>.yml`) which inherit the caller commit.
 - Every `actions/checkout` step MUST specify `persist-credentials: false` so tokens (`GITHUB_TOKEN`, `MAVEN_PUBLISH_TOKEN`) are never written to `.git/config` on shared self-hosted runners.
 - Steps requiring `git push` after checkout MUST use ephemeral per-step `GIT_ASKPASS` reading from `$GH_TOKEN` and cleaning up via `trap`.
 - `self-test.yml` MUST pass `--ignore-scripts` to `npm ci --prefix tests`.

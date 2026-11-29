@@ -1,5 +1,5 @@
 // tests/check-workflow-security.test.cjs
-// Repo-wide static security & public-safety gate across all 12 workflows,
+// Repo-wide static security & public-safety gate across all 14 workflows,
 // scripts, tests, and docs.
 'use strict';
 
@@ -15,7 +15,7 @@ const workflowFiles = fs.readdirSync(WORKFLOWS_DIR)
   .filter(f => f.endsWith('.yml') || f.endsWith('.yaml'))
   .sort();
 
-assert.equal(workflowFiles.length, 12, `Expected 12 workflows, found ${workflowFiles.length}: ${workflowFiles.join(', ')}`);
+assert.equal(workflowFiles.length, 14, `Expected 14 workflows, found ${workflowFiles.length}: ${workflowFiles.join(', ')}`);
 
 const UNTRUSTED_EXPR_RE = /\$\{\{\s*(inputs\.|steps\.[^}]*\.outputs\.|needs\.[^}]*\.outputs\.|github\.event\.|github\.head_ref|github\.ref_name)/;
 const SHA_PIN_RE = /^[^@]+@[0-9a-f]{40}$/;
@@ -46,6 +46,15 @@ for (const file of workflowFiles) {
     assert.ok(job && job.permissions && typeof job.permissions === 'object',
       `${file} job '${jobName}': missing explicit job-level permissions:`);
     assert.notEqual(job.permissions, 'write-all', `${file} job '${jobName}': write-all forbidden`);
+
+    if (job.uses) {
+      const isLocalWorkflow = /^\.\/\.github\/workflows\/[A-Za-z0-9._-]+\.ya?ml$/.test(job.uses);
+      assert.ok(isLocalWorkflow || SHA_PIN_RE.test(job.uses),
+        `${file} job '${jobName}': reusable workflow '${job.uses}' must be a local ./.github/workflows/*.yml path or pinned to 40-char SHA`);
+      assert.equal(job.steps, undefined,
+        `${file} job '${jobName}': reusable caller job must not define steps`);
+      continue;
+    }
 
     assert.ok(Array.isArray(job.steps), `${file} job '${jobName}': steps must be an array`);
     for (const step of job.steps) {

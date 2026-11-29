@@ -1,0 +1,220 @@
+# =============================================================================
+# docs-lint.yml
+# =============================================================================
+# PURPOSE
+#   Reusable documentation, Mermaid 11.17.2 + JSDOM, relative-link/anchor,
+#   docs index completeness, and public-safety lint gate for all repositories.
+#
+#   Installs mermaid@11.17.2 + jsdom into an isolated RUNNER_TEMP workspace
+#   so non-Node repositories are never polluted with package.json or node_modules.
+#
+# USAGE (in a calling repository's workflow)
+#   jobs:
+#     docs-lint:
+#       permissions:
+#         contents: read
+#       uses: duikindiesee/kooker-workflows/.github/workflows/docs-lint.yml@<commit-sha>
+#       with:
+#         node-version: '22'
+# =============================================================================
+
+name: Docs, Mermaid, Link & Public-Safety Lint
+
+on:
+  workflow_call:
+    inputs:
+      node-version:
+        description: "Node.js major version to use when running lint scripts."
+        required: false
+        type: string
+        default: '22'
+      check-mermaid:
+        description: "Parse and render every Mermaid block using Mermaid 11.17.2 + JSDOM (securityLevel: strict)."
+        required: false
+        type: boolean
+        default: true
+      check-links:
+        description: "Validate relative Markdown links, heading anchors, and reject file:// / OS-absolute paths."
+        required: false
+        type: boolean
+        default: true
+      check-indexes:
+        description: "Verify docs/README.md and docs/specs/README.md index completeness."
+        required: false
+        type: boolean
+        default: true
+      check-public-safety:
+        description: "Scan tracked and non-ignored files for RFC1918 IPs, private paths, .local domains, and secrets."
+        required: false
+        type: boolean
+        default: true
+      run-repo-validate:
+        description: "Run caller repository's npm run validate and npm run public-safety if defined in root package.json."
+        required: false
+        type: boolean
+        default: false
+      exclude-paths:
+        description: "Comma-separated relative paths or prefixes to exclude from docs/safety scans."
+        required: false
+        type: string
+        default: ''
+      workflows-ref:
+        description: "kooker-workflows ref to source scripts/lint-docs.mjs and scripts/public-safety.mjs from (defaults to workflow SHA or devmain)."
+        required: false
+        type: string
+        default: ''
+
+permissions: {}
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  docs-lint:
+    permissions:
+      contents: read
+    runs-on: [self-hosted, Linux, X64, kooker1-org, docker]
+    steps:
+      - name: Validate workflow inputs
+        shell: bash
+        env:
+          NODE_VERSION: ${{ inputs.node-version }}
+          WORKFLOWS_REF: ${{ inputs.workflows-ref }}
+          EXCLUDE_PATHS: ${{ inputs.exclude-paths }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$NODE_VERSION" =~ ^(20|22|24|[2-9][0-9])$ ]]; then
+            echo "::error::Invalid node-version '$NODE_VERSION': expected Node >= 20 major version."
+            exit 1
+          fi
+          if [ -n "$WORKFLOWS_REF" ]; then
+            if [[ ! "$WORKFLOWS_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "$WORKFLOWS_REF" == -* ]] || [[ "$WORKFLOWS_REF" == /* ]] || [[ "$WORKFLOWS_REF" == *".."* ]]; then
+              echo "::error::Invalid workflows-ref '$WORKFLOWS_REF'."
+              exit 1
+            fi
+          fi
+          if [ -n "$EXCLUDE_PATHS" ]; then
+            if [[ "$EXCLUDE_PATHS" == *$'\n'* ]] || [[ "$EXCLUDE_PATHS" == *$'\r'* ]] || [[ "$EXCLUDE_PATHS" == *".."* ]]; then
+              echo "::error::Invalid exclude-paths '$EXCLUDE_PATHS'."
+              exit 1
+            fi
+          fi
+
+      - name: Checkout calling repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Fetch shared docs-lint scripts from kooker-workflows
+        if: github.repository != 'duikindiesee/kooker-workflows' || inputs.workflows-ref != ''
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: duikindiesee/kooker-workflows
+          ref: ${{ inputs.workflows-ref != '' && inputs.workflows-ref || github.workflow_sha || 'devmain' }}
+          persist-credentials: false
+          path: .kooker-workflows-docs-lint
+          sparse-checkout: |
+            scripts/lint-docs.mjs
+            scripts/public-safety.mjs
+          sparse-checkout-cone-mode: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Prepare isolated lint runner & dependencies
+        id: prep
+        shell: bash
+        env:
+          CHECK_MERMAID: ${{ inputs.check-mermaid }}
+        run: |
+          set -euo pipefail
+          LINT_TMP="$(mktemp -d "${RUNNER_TEMP:-/tmp}/docs-lint-XXXXXX")"
+          echo "lint_tmp=${LINT_TMP}" >> "$GITHUB_OUTPUT"
+          mkdir -p "${LINT_TMP}/scripts"
+
+          if [ -d ".kooker-workflows-docs-lint/scripts" ]; then
+            SRC_DIR=".kooker-workflows-docs-lint/scripts"
+          else
+            SRC_DIR="./scripts"
+          fi
+
+          cp -- "${SRC_DIR}/lint-docs.mjs" "${LINT_TMP}/scripts/lint-docs.mjs"
+          cp -- "${SRC_DIR}/public-safety.mjs" "${LINT_TMP}/scripts/public-safety.mjs"
+          rm -rf -- .kooker-workflows-docs-lint
+
+          if [ "${CHECK_MERMAID}" = "true" ]; then
+            mkdir -p "${LINT_TMP}/deps"
+            npm --prefix "${LINT_TMP}/deps" install --no-save --no-package-lock --ignore-scripts mermaid@11.17.2 jsdom
+          fi
+
+      - name: Run docs, Mermaid, link & index lint
+        if: inputs.check-mermaid || inputs.check-links || inputs.check-indexes
+        shell: bash
+        env:
+          LINT_TMP: ${{ steps.prep.outputs.lint_tmp }}
+          CHECK_MERMAID: ${{ inputs.check-mermaid }}
+          CHECK_LINKS: ${{ inputs.check-links }}
+          CHECK_INDEXES: ${{ inputs.check-indexes }}
+          EXCLUDE_PATHS: ${{ inputs.exclude-paths }}
+          DOCS_LINT_NODE_MODULES: ${{ steps.prep.outputs.lint_tmp }}/deps/node_modules
+        run: |
+          set -euo pipefail
+          if [ "$CHECK_MERMAID" = "true" ]; then
+            export DOCS_LINT_REQUIRE_MERMAID=true
+          else
+            export DOCS_LINT_REQUIRE_MERMAID=false
+          fi
+          node "${LINT_TMP}/scripts/lint-docs.mjs" --root "$PWD"
+
+      - name: Run public-safety scan
+        if: inputs.check-public-safety
+        shell: bash
+        env:
+          LINT_TMP: ${{ steps.prep.outputs.lint_tmp }}
+          EXCLUDE_PATHS: ${{ inputs.exclude-paths }}
+        run: |
+          set -euo pipefail
+          node "${LINT_TMP}/scripts/public-safety.mjs" --root "$PWD"
+
+      - name: Run repository validate & public-safety
+        if: inputs.run-repo-validate
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f "package.json" ]; then
+            echo "No root package.json present; skipping repository npm validate/public-safety."
+            exit 0
+          fi
+          HAS_VALIDATE="$(node -e "const p=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'));process.stdout.write(p.scripts&&p.scripts.validate?'true':'false')" package.json)"
+          HAS_SAFETY="$(node -e "const p=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'));process.stdout.write(p.scripts&&p.scripts['public-safety']?'true':'false')" package.json)"
+          if [ "$HAS_VALIDATE" = "true" ] || [ "$HAS_SAFETY" = "true" ]; then
+            if [ -f "package-lock.json" ]; then
+              npm ci --ignore-scripts
+            else
+              npm install --ignore-scripts --no-save
+            fi
+            if [ "$HAS_VALIDATE" = "true" ]; then
+              npm run validate
+            fi
+            if [ "$HAS_SAFETY" = "true" ]; then
+              npm run public-safety
+            fi
+          fi
+
+      - name: Cleanup temporary lint workspace
+        if: always() && steps.prep.outputs.lint_tmp != ''
+        shell: bash
+        env:
+          LINT_TMP: ${{ steps.prep.outputs.lint_tmp }}
+        run: |
+          set -euo pipefail
+          case "$LINT_TMP" in
+            "${RUNNER_TEMP:-/tmp}/docs-lint-"*)
+              rm -rf -- "$LINT_TMP"
+              ;;
+            *)
+              echo "::warning::Skipping cleanup of unexpected path '$LINT_TMP'."
+              ;;
+          esac

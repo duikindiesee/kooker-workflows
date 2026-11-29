@@ -13,3 +13,4 @@ This directory contains the security architecture, numbered contract specificati
   - [001 — Reusable Workflow Security Contract](specs/001-reusable-workflow-security-contract.md)
   - [002 — Swagger & Compliance Gates](specs/002-swagger-and-compliance-gates.md)
   - [003 — Release & GitOps Sync Contract](specs/003-release-and-gitops-sync-contract.md)
+  - [004 — Documentation, Mermaid & Public-Safety Lint Contract](specs/004-documentation-and-safety-lint-contract.md)

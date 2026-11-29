@@ -2673,7 +2673,7 @@ function runHelperIdentityCase({
         fs.mkdirSync(checkoutDir, { recursive: true });
         spawnSync('git', ['init', '-b', 'main'], { cwd: checkoutDir });
         spawnSync('git', ['config', 'user.name', 'Test'], { cwd: checkoutDir });
-        spawnSync('git', ['config', 'user.email', 'test@test.local'], { cwd: checkoutDir });
+        spawnSync('git', ['config', 'user.email', 'test@example.invalid'], { cwd: checkoutDir });
         fs.writeFileSync(path.join(checkoutDir, 'README.md'), 'test helper\n');
         spawnSync('git', ['add', '.'], { cwd: checkoutDir });
         spawnSync('git', ['commit', '-m', 'init'], { cwd: checkoutDir });
@@ -2881,7 +2881,7 @@ function runValidHelperOfflineChainCase() {
     fs.mkdirSync(remoteRepoDir, { recursive: true });
     spawnSync('git', ['init', '-b', 'main'], { cwd: remoteRepoDir });
     spawnSync('git', ['config', 'user.name', 'Kooker Bot'], { cwd: remoteRepoDir });
-    spawnSync('git', ['config', 'user.email', 'bot@kooker.local'], { cwd: remoteRepoDir });
+    spawnSync('git', ['config', 'user.email', 'bot@example.invalid'], { cwd: remoteRepoDir });
 
     // Copy current actual workflow and helper files into private mock repo
     fs.mkdirSync(path.join(remoteRepoDir, '.github/workflows'), { recursive: true });
@@ -3111,7 +3111,7 @@ function runConnectedHelperNegativeChainCase({
     fs.mkdirSync(remoteRepoDir, { recursive: true });
     spawnSync('git', ['init', '-b', 'main'], { cwd: remoteRepoDir });
     spawnSync('git', ['config', 'user.name', 'Kooker Bot'], { cwd: remoteRepoDir });
-    spawnSync('git', ['config', 'user.email', 'bot@kooker.local'], { cwd: remoteRepoDir });
+    spawnSync('git', ['config', 'user.email', 'bot@example.invalid'], { cwd: remoteRepoDir });
 
     fs.mkdirSync(path.join(remoteRepoDir, '.github/workflows'), { recursive: true });
     fs.copyFileSync(WORKFLOW_PATH, path.join(remoteRepoDir, '.github/workflows/gitops-sync.yml'));
@@ -3463,7 +3463,7 @@ function runControlledWorkflowChainCase({
     fs.mkdirSync(remoteHelperDir, { recursive: true });
     spawnSync('git', ['init', '-b', 'main'], { cwd: remoteHelperDir });
     spawnSync('git', ['config', 'user.name', 'Kooker Bot'], { cwd: remoteHelperDir });
-    spawnSync('git', ['config', 'user.email', 'bot@kooker.local'], { cwd: remoteHelperDir });
+    spawnSync('git', ['config', 'user.email', 'bot@example.invalid'], { cwd: remoteHelperDir });
     fs.mkdirSync(path.join(remoteHelperDir, '.github/workflows'), { recursive: true });
     fs.copyFileSync(WORKFLOW_PATH, path.join(remoteHelperDir, '.github/workflows/gitops-sync.yml'));
     fs.cpSync(path.join(REPO_ROOT, 'scripts'), path.join(remoteHelperDir, 'scripts'), { recursive: true });
@@ -3487,7 +3487,7 @@ function runControlledWorkflowChainCase({
     const rCloneInfra = spawnSync('git', ['clone', infraOriginDir, infraDir]);
     assert.equal(rCloneInfra.status, 0, `Infra clone failed: ${rCloneInfra.stderr}`);
     spawnSync('git', ['config', 'user.name', 'Kooker Infra Bot'], { cwd: infraDir });
-    spawnSync('git', ['config', 'user.email', 'infra-bot@kooker.local'], { cwd: infraDir });
+    spawnSync('git', ['config', 'user.email', 'infra-bot@example.invalid'], { cwd: infraDir });
 
     const isCityLifeFault = (chainFault === 'citylife_hold' || chainFault === 'citylife_hold_malformed' || chainFault === 'citylife_hold_valid');
     const isTagMode = (chainFault === 'legacy_omitted_digest' || chainFault === 'empty_digest_tag_mode' || isCityLifeFault);
