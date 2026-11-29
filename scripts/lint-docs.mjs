@@ -793,7 +793,7 @@ async function main() {
       if (!opts.checkLinks) continue;
 
       if (!isExactFile && !isExactDir) {
-        errors.push(`${info.rel}:${link.line}: broken or case-mismatched relative link target '${target}' (missing '${targetRelRaw}')`);
+        errors.push(`${info.rel}:${link.line}: broken relative link target '${target}' (missing '${targetRelRaw}')`);
         continue;
       }
 
