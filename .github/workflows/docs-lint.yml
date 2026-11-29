@@ -73,7 +73,7 @@ jobs:
   docs-lint:
     permissions:
       contents: read
-    runs-on: [self-hosted, Linux, X64, kooker1-org, docker]
+    runs-on: ubuntu-latest
     steps:
       - name: Validate workflow inputs
         shell: bash

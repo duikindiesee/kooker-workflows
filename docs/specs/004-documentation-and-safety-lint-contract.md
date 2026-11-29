@@ -100,6 +100,7 @@ sequenceDiagram
   - `exclude-paths` (string, default `''`; rejects newlines and `..`)
   - `workflows-ref` (string, default `''`; validated ref string, defaults to `github.workflow_sha` or `'devmain'`)
 - **Security:** Top-level `permissions: {}`, job `permissions: { contents: read }`, `FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true`, 40-char SHA-pinned `actions/checkout` (`persist-credentials: false`) and `actions/setup-node`, `env:` input binding, `set -euo pipefail`, and `if: always()` temp cleanup.
+- **Runner:** Executes on GitHub-hosted `ubuntu-latest` with isolated `RUNNER_TEMP` script and dependency staging so non-Node repositories remain clean.
 - **Self-Test Caller (`.github/workflows/docs-lint-self.yml`):** Triggers on `push: branches: ["**"]` and `pull_request:`, calling `./.github/workflows/docs-lint.yml` with `permissions: { contents: read }` so PRs in `kooker-workflows` exercise the PR's own workflow and scripts directly.
 
 ## 4. Standalone Scripts Contract

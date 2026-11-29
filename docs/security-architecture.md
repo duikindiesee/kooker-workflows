@@ -22,7 +22,7 @@ flowchart TB
     SELFTEST["CI Self-Test Gate<br/>self-test.yml + docs-lint-self.yml + actionlint"]
   end
 
-  subgraph RunnerBoundary["Self-Hosted Runner Trust Boundary (kooker1-org / windows-latest)"]
+  subgraph RunnerBoundary["Runner Trust Boundary (kooker1-org / ubuntu-latest / windows-latest)"]
     ENVGATE["env: Input Binding + Regex Path/SemVer Guards<br/>(No direct ${{ }} inside run:)"]
     CHECKOUT["SHA-Pinned Actions + persist-credentials: false<br/>(Ephemeral GIT_ASKPASS / 0600 curl config)"]
     TEMP["Isolated RUNNER_TEMP Workspaces (mktemp -d + cleanup)"]
@@ -193,7 +193,7 @@ sequenceDiagram
   DocsLint->>Temp: Always clean up $LINT_TMP via prefix-guarded rm -rf
 ```
 
-See [Specification 004](specs/004-documentation-and-safety-lint-contract.md) for the full component and isolation contract.
+Runs on `ubuntu-latest`; see [Specification 004](specs/004-documentation-and-safety-lint-contract.md) for the full component, runner, and isolation contract.
 
 ---
 

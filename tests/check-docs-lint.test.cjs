@@ -63,7 +63,7 @@ function runScript(scriptPath, args = [], extraEnv = {}) {
 
   const job = wf.jobs['docs-lint'];
   assert.deepEqual(job.permissions, { contents: 'read' });
-  assert.deepEqual(job['runs-on'], ['self-hosted', 'Linux', 'X64', 'kooker1-org', 'docker']);
+  assert.equal(job['runs-on'], 'ubuntu-latest');
 
   assert.match(wfRaw, /mermaid@11\.17\.2 jsdom/);
   assert.match(wfRaw, /--no-save --no-package-lock --ignore-scripts/);
