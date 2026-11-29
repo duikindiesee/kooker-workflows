@@ -139,7 +139,7 @@ function stripHtmlCommentsOutsideCode(line, inComment) {
     if (active) {
       const closeIdx = s.indexOf('-->', i);
       if (closeIdx === -1) return { cleaned: out, inComment: true };
-      out += ' '.repeat(closeIdx + 3 - i);
+      if (/\S/.test(out)) out += ' ';
       i = closeIdx + 3;
       active = false;
       continue;
@@ -169,7 +169,7 @@ function stripHtmlCommentsOutsideCode(line, inComment) {
     if (s.startsWith('<!--', i)) {
       const closeIdx = s.indexOf('-->', i + 4);
       if (closeIdx === -1) return { cleaned: out, inComment: true };
-      out += ' '.repeat(closeIdx + 3 - i);
+      if (/\S/.test(out)) out += ' ';
       i = closeIdx + 3;
       continue;
     }
@@ -222,8 +222,8 @@ function parseMarkdownStructure(content) {
         prevWasBlankOrStart = true;
         continue;
       }
-      const isIndented = /^(?: {4}|\t)/.test(cleaned);
-      const isNestedList = /^(?: {4}|\t)+(?:[-*+]|\d+[.)])\s+/.test(cleaned);
+      const isIndented = /^(?: {4}|\t)/.test(line);
+      const isNestedList = /^(?: {4}|\t)+(?:[-*+]|\d+[.)])\s+/.test(line);
       if (isIndented && !isNestedList && (prevWasBlankOrStart || inIndentedCode)) {
         inIndentedCode = true;
         prevWasBlankOrStart = false;
@@ -261,14 +261,44 @@ function parseMarkdownStructure(content) {
   return { mermaidBlocks, nonFenceLines };
 }
 
+function tokenizeCodeSpansForSlug(str, codeSpans) {
+  const s = String(str || "");
+  let out = "";
+  let i = 0;
+  while (i < s.length) {
+    if (s[i] === "\\" && i + 1 < s.length) { out += s.slice(i, i + 2); i += 2; continue; }
+    if (s[i] === "`") {
+      let openLen = 0;
+      while (i + openLen < s.length && s[i + openLen] === "`") openLen += 1;
+      let j = i + openLen;
+      let closeStart = -1;
+      while (j < s.length) {
+        if (s[j] === "`") {
+          let runLen = 0;
+          while (j + runLen < s.length && s[j + runLen] === "`") runLen += 1;
+          if (runLen === openLen) { closeStart = j; break; }
+          j += runLen;
+        } else { j += 1; }
+      }
+      if (closeStart !== -1) {
+        const inner = s.slice(i + openLen, closeStart).trim();
+        const token = `\u0000CODE${codeSpans.length}\u0000`;
+        codeSpans.push(inner);
+        out += token;
+        i = closeStart + openLen;
+      } else { out += s.slice(i, i + openLen); i += openLen; }
+      continue;
+    }
+    out += s[i];
+    i += 1;
+  }
+  return out;
+}
+
 function githubSlugify(rawHeading) {
   const codeSpans = [];
   let text = String(rawHeading || '').replace(/\s+#+\s*$/, '');
-  text = text.replace(/(`+)([^`]*?)\1/g, (_m, _t, inner) => {
-    const token = `\u0000CODE${codeSpans.length}\u0000`;
-    codeSpans.push(inner);
-    return token;
-  });
+  text = tokenizeCodeSpansForSlug(text, codeSpans);
   text = text
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
@@ -630,13 +660,44 @@ async function loadMermaidRunner(repoRoot, explicitNodeModules) {
   };
 }
 
+function stripFrontmatterAndInitDirectives(code) {
+  const lines = String(code || "").split(/\r?\n/);
+  const result = [];
+  let i = 0;
+  while (i < lines.length && !lines[i].trim()) { result.push(""); i += 1; }
+  if (i < lines.length && lines[i].trim() === "---") {
+    let closeIdx = -1;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      if (lines[j].trim() === "---") { closeIdx = j; break; }
+    }
+    if (closeIdx !== -1) {
+      while (i <= closeIdx) { result.push(""); i += 1; }
+    }
+  }
+  let inInitBlock = false;
+  for (; i < lines.length; i += 1) {
+    let line = lines[i];
+    if (inInitBlock) {
+      const closeIdx = line.indexOf("}%%");
+      if (closeIdx === -1) { result.push(""); continue; }
+      line = line.slice(closeIdx + 3);
+      inInitBlock = false;
+    }
+    line = line.replace(/%%\{[\s\S]*?\}%%/g, "");
+    const openIdx = line.indexOf("%%{");
+    if (openIdx !== -1) { line = line.slice(0, openIdx); inInitBlock = true; }
+    result.push(line);
+  }
+  return result;
+}
+
 function checkMermaidStaticSemantics(block) {
   const issues = [];
-  const rawLines = block.code.split(/\r?\n/);
+  const rawLines = stripFrontmatterAndInitDirectives(block.code);
   let firstLine = '';
   for (const raw of rawLines) {
     const t = raw.trim();
-    if (!t || t.startsWith('%%') || t === '---') continue;
+    if (!t || t.startsWith('%%')) continue;
     firstLine = t.split(/[\s(]+/)[0];
     break;
   }
@@ -646,8 +707,9 @@ function checkMermaidStaticSemantics(block) {
       if (!l.trim() || l.trim().startsWith('%%')) continue;
       if (
         /^\s*(?:actor|participant)\s+Actor(?:\s+as\b|\s*$)/i.test(l) ||
-        /(?:^|\b)Actor\s*(?:-->>|->>|-->|->|--x|-x|--\)|-\))/i.test(l) ||
-        /(?:-->>|->>|-->|->|--x|-x|--\)|-\))\s*Actor\b/i.test(l)
+        /^\s*(?:activate|deactivate|destroy|create\s+(?:actor|participant))\s+Actor\b/i.test(l) ||
+        /(?:^|\b)Actor\s*(?:<<-->>|-->>|->>\+|->>-|->>|-->|->|--x|-x|--\)|-\))/i.test(l) ||
+        /(?:<<-->>|-->>|->>\+|->>-|->>|-->|->|--x|-x|--\)|-\))\s*Actor\b/i.test(l)
       ) {
         issues.push(`${block.rel}:${block.startLine + i + 1}: Reserved keyword "Actor" in sequenceDiagram`);
       }
@@ -658,7 +720,7 @@ function checkMermaidStaticSemantics(block) {
     }
   } else if (firstLine === 'flowchart' || firstLine === 'flowchart-v2' || firstLine === 'graph') {
     const pipeRe = /(?:<<-->>|<-->|<--|o--o|x--x|--o|--x|-\.->|-\.-|-->|---|==>|===|~~~)\s*\|(\s*"[^"\n]*"\s*|[^|\n]+)\|/g;
-    const inlineRe = /(?:^|\s)(?:--\s+(.+?)\s+(?:-->|---|--o|--x)|-\.\s+(.+?)\s+\.-+>?|==\s+(.+?)\s+==+>?)(?=\s|$)/g;
+    const inlineRe = /(?:^|\s)(?:--\s+(.+?)\s+(?:-->|---|--o|--x)|-\.\s+(.+?)\s+\.-+>?|==\s+(.+?)\s+==+>?)(?=\s|$|[A-Za-z0-9_"\[\(\{|])/g;
     for (let i = 0; i < rawLines.length; i++) {
       const l = rawLines[i];
       if (!l.trim() || l.trim().startsWith('%%')) continue;

@@ -326,3 +326,68 @@ withTempRepo((dir) => {
   assert.equal(ok.status, 0, `Expected non-private Windows paths to pass, got: ${ok.stderr}`);
   console.log('PASS public-safety.mjs allows unrelated Windows path prefixes');
 });
+
+// 8. G13 & G14: Leading HTML comment indentation, multi-backtick slug, Mermaid frontmatter/init/destroy
+withTempRepo((dir) => {
+  writeFiles(dir, {
+    'README.md': [
+      '# Demo',
+      '## Use ``<Route> `x` `` in App.jsx',
+      'See [ok](#use-route-x-in-appjsx).',
+      '',
+    ].join('\n'),
+    'docs/README.md': '# Docs\n',
+  });
+  const ok = runScript(LINT_DOCS, ['--root', dir, '--no-mermaid']);
+  assert.equal(ok.status, 0, `Multi-backtick heading slug must pass: ${ok.stderr}`);
+});
+
+withTempRepo((dir) => {
+  writeFiles(dir, {
+    'README.md': '<!-- note --> [broken](missing.md)\n',
+    'docs/README.md': '# Docs\n',
+  });
+  const badHtml = runScript(LINT_DOCS, ['--root', dir, '--no-mermaid']);
+  assert.notEqual(badHtml.status, 0, 'Leading HTML comment must NOT hide broken link as 4-space code block');
+  assert.match(badHtml.stderr, /broken relative link target/);
+});
+
+{
+  const mermaidNodeModules = process.env.DOCS_LINT_NODE_MODULES || process.env.MERMAID_NODE_MODULES || '';
+  if (mermaidNodeModules) {
+    withTempRepo((dir) => {
+      writeFiles(dir, {
+        'README.md': [
+          '# FM',
+          '```mermaid',
+          '---',
+          'title: Flow',
+          '---',
+          'flowchart LR',
+          '  A -- /api/v1 --> B',
+          '```',
+          '',
+        ].join('\n'),
+        'docs/README.md': '# Docs\n',
+      });
+      const badFm = runScript(LINT_DOCS, ['--root', dir, '--require-mermaid', '--node-modules', mermaidNodeModules]);
+      assert.notEqual(badFm.status, 0, 'YAML frontmatter must not bypass Mermaid static semantics');
+    });
+
+    withTempRepo((dir) => {
+      writeFiles(dir, {
+        'README.md': [
+          '# Init',
+          '```mermaid',
+          "%%{init: {'theme': 'default'}}%% flowchart LR",
+          '  A -- /api/v1 --> B',
+          '```',
+          '',
+        ].join('\n'),
+        'docs/README.md': '# Docs\n',
+      });
+      const badInit = runScript(LINT_DOCS, ['--root', dir, '--require-mermaid', '--node-modules', mermaidNodeModules]);
+      assert.notEqual(badInit.status, 0, 'Inline %%{init}%% must not bypass Mermaid static semantics');
+    });
+  }
+}
