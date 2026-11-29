@@ -23,7 +23,7 @@ function parseArgs(argv) {
     checkMermaid: envBool(process.env.CHECK_MERMAID ?? process.env.DOCS_LINT_MERMAID, true),
     checkLinks: envBool(process.env.CHECK_LINKS ?? process.env.DOCS_LINT_LINKS, true),
     checkIndexes: envBool(process.env.CHECK_INDEXES ?? process.env.DOCS_LINT_INDEXES, true),
-    requireMermaid: envBool(process.env.DOCS_LINT_REQUIRE_MERMAID ?? process.env.CI, false),
+    requireMermaid: envBool(process.env.DOCS_LINT_REQUIRE_MERMAID ?? process.env.REQUIRE_MERMAID ?? process.env.CI, false),
     excludeRaw: process.env.EXCLUDE_PATHS || process.env.DOCS_LINT_EXCLUDE || '',
   };
 
@@ -102,8 +102,9 @@ function isExcluded(relPosix, excludes) {
   return false;
 }
 
-function collectMarkdownFiles(root, excludes) {
-  const results = [];
+function collectRepoFilesCaseExact(root, excludes) {
+  const allFiles = [];
+  const mdFiles = [];
   function walk(dir) {
     const entries = fs.readdirSync(dir, { withFileTypes: true });
     entries.sort((a, b) => a.name.localeCompare(b.name));
@@ -114,46 +115,124 @@ function collectMarkdownFiles(root, excludes) {
       if (isExcluded(rel, excludes)) continue;
       if (entry.isDirectory()) {
         walk(full);
-      } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.md')) {
-        results.push(full);
+      } else if (entry.isFile()) {
+        allFiles.push({ full, rel });
+        if (entry.name.toLowerCase().endsWith('.md')) {
+          mdFiles.push(full);
+        }
       }
     }
   }
   walk(root);
-  return results;
+  return { allFiles, mdFiles };
 }
 
 /**
  * Separates fenced code blocks from Markdown text while keeping 1-based line numbers intact.
  */
+function stripHtmlCommentsOutsideCode(line, inComment) {
+  const s = String(line || '');
+  let out = '';
+  let i = 0;
+  let active = inComment;
+  while (i < s.length) {
+    if (active) {
+      const closeIdx = s.indexOf('-->', i);
+      if (closeIdx === -1) return { cleaned: out, inComment: true };
+      out += ' '.repeat(closeIdx + 3 - i);
+      i = closeIdx + 3;
+      active = false;
+      continue;
+    }
+    if (s[i] === '\\' && i + 1 < s.length) {
+      out += s.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (s[i] === '`') {
+      let ticks = 0;
+      while (i + ticks < s.length && s[i + ticks] === '`') ticks++;
+      let j = i + ticks;
+      let closeStart = -1;
+      while (j < s.length) {
+        if (s[j] === '`') {
+          let runLen = 0;
+          while (j + runLen < s.length && s[j + runLen] === '`') runLen++;
+          if (runLen === ticks) { closeStart = j; break; }
+          j += runLen;
+        } else { j++; }
+      }
+      if (closeStart !== -1) { out += s.slice(i, closeStart + ticks); i = closeStart + ticks; }
+      else { out += s.slice(i, i + ticks); i += ticks; }
+      continue;
+    }
+    if (s.startsWith('<!--', i)) {
+      const closeIdx = s.indexOf('-->', i + 4);
+      if (closeIdx === -1) return { cleaned: out, inComment: true };
+      out += ' '.repeat(closeIdx + 3 - i);
+      i = closeIdx + 3;
+      continue;
+    }
+    out += s[i];
+    i++;
+  }
+  return { cleaned: out, inComment: false };
+}
+
 function parseMarkdownStructure(content) {
   const lines = content.split(/\r?\n/);
   const mermaidBlocks = [];
   const nonFenceLines = [];
 
   let activeFence = null;
+  let inHtmlComment = false;
+  let prevWasBlankOrStart = true;
+  let inIndentedCode = false;
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (!activeFence) {
-      const openMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-      if (openMatch) {
-        const marker = openMatch[1];
-        const info = openMatch[2].trim();
-        if (marker[0] === '`' && info.includes('`')) {
-          nonFenceLines.push(line);
+      if (!inHtmlComment) {
+        const openMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+        if (openMatch) {
+          const marker = openMatch[1];
+          const info = openMatch[2].trim();
+          if (marker[0] === '`' && info.includes('`')) {
+            nonFenceLines.push(line);
+            prevWasBlankOrStart = false;
+            continue;
+          }
+          inIndentedCode = false;
+          activeFence = {
+            char: marker[0],
+            len: marker.length,
+            info: info.split(/\s+/)[0].toLowerCase(),
+            startLine: i + 1,
+            body: [],
+          };
+          nonFenceLines.push('');
           continue;
         }
-        activeFence = {
-          char: marker[0],
-          len: marker.length,
-          info: info.split(/\s+/)[0].toLowerCase(),
-          startLine: i + 1,
-          body: [],
-        };
+      }
+      const cRes = stripHtmlCommentsOutsideCode(line, inHtmlComment);
+      inHtmlComment = cRes.inComment;
+      const cleaned = cRes.cleaned;
+      if (!cleaned.trim()) {
+        nonFenceLines.push('');
+        prevWasBlankOrStart = true;
+        continue;
+      }
+      const isIndented = /^(?: {4}|\t)/.test(cleaned);
+      const isNestedList = /^(?: {4}|\t)+(?:[-*+]|\d+[.)])\s+/.test(cleaned);
+      if (isIndented && !isNestedList && (prevWasBlankOrStart || inIndentedCode)) {
+        inIndentedCode = true;
+        prevWasBlankOrStart = false;
         nonFenceLines.push('');
         continue;
       }
-      nonFenceLines.push(line);
+      inIndentedCode = false;
+      prevWasBlankOrStart = false;
+      nonFenceLines.push(cleaned);
     } else {
       const closeRe = new RegExp(`^ {0,3}${activeFence.char}{${activeFence.len},}\\s*$`);
       if (closeRe.test(line)) {
@@ -164,6 +243,7 @@ function parseMarkdownStructure(content) {
           });
         }
         activeFence = null;
+        prevWasBlankOrStart = true;
       } else {
         activeFence.body.push(line);
       }
@@ -171,29 +251,44 @@ function parseMarkdownStructure(content) {
     }
   }
 
+  if (activeFence && activeFence.info === 'mermaid') {
+    mermaidBlocks.push({
+      startLine: activeFence.startLine,
+      code: activeFence.body.join('\n'),
+    });
+  }
+
   return { mermaidBlocks, nonFenceLines };
 }
 
-/**
- * Computes GitHub-compatible heading slugs with duplicate -1/-2 suffixing.
- */
 function githubSlugify(rawHeading) {
-  let text = rawHeading
-    .replace(/\s+#+\s*$/, '')
+  const codeSpans = [];
+  let text = String(rawHeading || '').replace(/\s+#+\s*$/, '');
+  text = text.replace(/(`+)([^`]*?)\1/g, (_m, _t, inner) => {
+    const token = `\u0000CODE${codeSpans.length}\u0000`;
+    codeSpans.push(inner);
+    return token;
+  });
+  text = text
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
     .replace(/<[^>]+>/g, '')
-    .replace(/`+/g, '')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&nbsp;/gi, ' ')
     .replace(/\*\*/g, '')
     .replace(/__/g, '')
     .replace(/~~/g, '')
     .replace(/\*/g, '')
     .replace(/\\([\\`*_{}[\]()#+\-.!])/g, '$1')
+    .replace(/\u0000CODE(\d+)\u0000/g, (_m, idx) => codeSpans[Number(idx)] ?? '')
     .trim()
     .toLowerCase();
 
-  // Keep Unicode letters, numbers, spaces, underscores, and hyphens; drop punctuation
-  text = text.replace(/[^\p{L}\p{N}\s_-]/gu, '');
+  text = text.replace(/[^\p{L}\p{N}\p{M}\s_-]/gu, '');
   text = text.replace(/ /g, '-');
   return text;
 }
@@ -259,15 +354,32 @@ function stripInlineCode(line) {
   let out = '';
   let i = 0;
   while (i < line.length) {
+    if (line[i] === '\\' && i + 1 < line.length) {
+      out += line.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
     if (line[i] === '`') {
       let ticks = 0;
       while (i + ticks < line.length && line[i + ticks] === '`') ticks++;
-      const closeIdx = line.indexOf('`'.repeat(ticks), i + ticks);
-      if (closeIdx !== -1) {
-        out += ' '.repeat(closeIdx + ticks - i);
-        i = closeIdx + ticks;
+      let j = i + ticks;
+      let closeStart = -1;
+      while (j < line.length) {
+        if (line[j] === '`') {
+          let runLen = 0;
+          while (j + runLen < line.length && line[j + runLen] === '`') runLen++;
+          if (runLen === ticks) { closeStart = j; break; }
+          j += runLen;
+        } else { j++; }
+      }
+      if (closeStart !== -1) {
+        out += line.slice(i, closeStart + ticks).replace(/[^\n]/g, ' ');
+        i = closeStart + ticks;
         continue;
       }
+      out += line.slice(i, i + ticks);
+      i += ticks;
+      continue;
     }
     out += line[i];
     i++;
@@ -275,96 +387,116 @@ function stripInlineCode(line) {
   return out;
 }
 
-/**
- * Extracts inline Markdown links `[text](target)` and `![alt](target)`.
- * Strictly requires `](` with no whitespace between `]` and `(` so prose like
- * `[Label] (Priority: P1)` is never treated as a link.
- */
+function parseRefTarget(rawInside) {
+  const s = String(rawInside || '').trim();
+  if (!s) return '';
+  if (s.startsWith('<')) {
+    const closeIdx = s.indexOf('>');
+    if (closeIdx !== -1) return s.slice(1, closeIdx).trim();
+  }
+  const titleMatch = s.match(/^(\S+?)(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?$/);
+  return titleMatch ? titleMatch[1] : s;
+}
+
+function findMatchingBracket(str, openIdx) {
+  let depth = 1;
+  let j = openIdx + 1;
+  while (j < str.length && depth > 0) {
+    if (str[j] === '\\') { j += 2; continue; }
+    if (str[j] === '[') depth++;
+    else if (str[j] === ']') depth--;
+    j++;
+  }
+  return depth === 0 ? j - 1 : -1;
+}
+
 function extractMarkdownLinks(nonFenceLines) {
   const links = [];
+  const refDefs = new Map();
+  const refCandidates = [];
 
   for (let lineIdx = 0; lineIdx < nonFenceLines.length; lineIdx++) {
-    const line = stripInlineCode(nonFenceLines[lineIdx]);
+    const rawLine = nonFenceLines[lineIdx];
+    const lineNum = lineIdx + 1;
+
+    const refDefMatch = rawLine.match(/^ {0,3}\[([^\]]+)\]:\s*(.+)$/);
+    if (refDefMatch) {
+      const key = refDefMatch[1].trim().toLowerCase().replace(/\s+/g, ' ');
+      const target = parseRefTarget(refDefMatch[2]);
+      if (key && target && !refDefs.has(key)) refDefs.set(key, target);
+      continue;
+    }
+
+    const line = stripInlineCode(rawLine);
     let i = 0;
     while (i < line.length) {
-      const openBracket = line.indexOf('[', i);
-      if (openBracket === -1) break;
-      if (openBracket > 0 && line[openBracket - 1] === '\\') {
-        i = openBracket + 1;
-        continue;
-      }
+      if (line[i] === '\\') { i += 2; continue; }
+      if (line[i] !== '[') { i++; continue; }
+      const closeBracket = findMatchingBracket(line, i);
+      if (closeBracket === -1) { i++; continue; }
 
-      // Find matching closing bracket, supporting 1 level of nested brackets
-      let depth = 1;
-      let j = openBracket + 1;
-      while (j < line.length && depth > 0) {
-        if (line[j] === '\\') {
-          j += 2;
-          continue;
-        }
-        if (line[j] === '[') depth++;
-        else if (line[j] === ']') depth--;
-        j++;
-      }
-      if (depth !== 0) {
-        i = openBracket + 1;
-        continue;
-      }
-      const closeBracket = j - 1;
-
-      // Require immediate `(` after `]`
-      if (line[closeBracket + 1] !== '(') {
-        i = closeBracket + 1;
-        continue;
-      }
-
-      // Parse target inside (...) with balanced parentheses
-      let p = closeBracket + 2;
-      while (p < line.length && /\s/.test(line[p])) p++;
-
-      let rawTarget = '';
-      if (line[p] === '<') {
-        const endAngle = line.indexOf('>', p + 1);
-        if (endAngle === -1) {
-          i = closeBracket + 2;
-          continue;
-        }
-        rawTarget = line.slice(p + 1, endAngle).trim();
-        const closeParen = line.indexOf(')', endAngle + 1);
-        if (closeParen === -1) {
-          i = closeBracket + 2;
-          continue;
-        }
-        i = closeParen + 1;
-      } else {
-        let parenDepth = 1;
-        let k = p;
-        while (k < line.length && parenDepth > 0) {
-          if (line[k] === '\\') {
-            k += 2;
-            continue;
+      if (line[closeBracket + 1] === '(') {
+        let p = closeBracket + 2;
+        while (p < line.length && /\s/.test(line[p])) p++;
+        let rawTarget = '';
+        if (line[p] === '<') {
+          const endAngle = line.indexOf('>', p + 1);
+          if (endAngle === -1) { i = closeBracket + 2; continue; }
+          rawTarget = line.slice(p + 1, endAngle).trim();
+          const closeParen = line.indexOf(')', endAngle + 1);
+          if (closeParen === -1) { i = closeBracket + 2; continue; }
+          i = closeParen + 1;
+        } else {
+          let parenDepth = 1;
+          let k = p;
+          while (k < line.length && parenDepth > 0) {
+            if (line[k] === '\\') { k += 2; continue; }
+            if (line[k] === '(') parenDepth++;
+            else if (line[k] === ')') parenDepth--;
+            k++;
           }
-          if (line[k] === '(') parenDepth++;
-          else if (line[k] === ')') parenDepth--;
-          k++;
+          if (parenDepth !== 0) { i = closeBracket + 2; continue; }
+          const inner = line.slice(p, k - 1).trim();
+          const titleMatch = inner.match(/^(\S+?)(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?$/);
+          rawTarget = titleMatch ? titleMatch[1] : inner;
+          i = k;
         }
-        if (parenDepth !== 0) {
-          i = closeBracket + 2;
-          continue;
-        }
-        const inner = line.slice(p, k - 1).trim();
-        // Strip optional title: target "title" or target 'title'
-        const titleMatch = inner.match(/^(\S+?)(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?$/);
-        rawTarget = titleMatch ? titleMatch[1] : inner;
-        i = k;
+        if (rawTarget) links.push({ line: lineNum, target: rawTarget });
+        continue;
       }
 
-      if (rawTarget) {
-        links.push({ line: lineIdx + 1, target: rawTarget });
+      if (line[closeBracket + 1] === '[') {
+        const close2 = findMatchingBracket(line, closeBracket + 1);
+        if (close2 !== -1) {
+          const textPart = rawLine.slice(i + 1, closeBracket);
+          const refPart = rawLine.slice(closeBracket + 2, close2);
+          const key = (refPart || textPart).trim().toLowerCase().replace(/\s+/g, ' ');
+          if (key) refCandidates.push({ line: lineNum, key });
+          i = close2 + 1;
+          continue;
+        }
+      } else if (line[closeBracket + 1] !== ':') {
+        const key = rawLine.slice(i + 1, closeBracket).trim().toLowerCase().replace(/\s+/g, ' ');
+        if (key) refCandidates.push({ line: lineNum, key });
       }
+      i = closeBracket + 1;
+    }
+
+    for (const m of line.matchAll(/<a\b[^>]*?(?<![A-Za-z0-9_-])href\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
+      const target = String(m[1] !== undefined ? m[1] : (m[2] ?? '')).trim();
+      if (target) links.push({ line: lineNum, target });
+    }
+    for (const m of line.matchAll(/<img\b[^>]*?(?<![A-Za-z0-9_-])src\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
+      const target = String(m[1] !== undefined ? m[1] : (m[2] ?? '')).trim();
+      if (target) links.push({ line: lineNum, target });
     }
   }
 
+  for (const cand of refCandidates) {
+    if (!refDefs.has(cand.key)) continue;
+    const target = refDefs.get(cand.key);
+    if (target) links.push({ line: cand.line, target });
+  }
   return links;
 }
 
@@ -498,13 +630,88 @@ async function loadMermaidRunner(repoRoot, explicitNodeModules) {
   };
 }
 
+function checkMermaidStaticSemantics(block) {
+  const issues = [];
+  const rawLines = block.code.split(/\r?\n/);
+  let firstLine = '';
+  for (const raw of rawLines) {
+    const t = raw.trim();
+    if (!t || t.startsWith('%%') || t === '---') continue;
+    firstLine = t.split(/[\s(]+/)[0];
+    break;
+  }
+  if (firstLine === 'sequenceDiagram') {
+    for (let i = 0; i < rawLines.length; i++) {
+      const l = rawLines[i];
+      if (!l.trim() || l.trim().startsWith('%%')) continue;
+      if (
+        /^\s*(?:actor|participant)\s+Actor(?:\s+as\b|\s*$)/i.test(l) ||
+        /(?:^|\b)Actor\s*(?:-->>|->>|-->|->|--x|-x|--\)|-\))/i.test(l) ||
+        /(?:-->>|->>|-->|->|--x|-x|--\)|-\))\s*Actor\b/i.test(l)
+      ) {
+        issues.push(`${block.rel}:${block.startLine + i + 1}: Reserved keyword "Actor" in sequenceDiagram`);
+      }
+      const noEntities = l.replace(/%%.*$/, '').replace(/#[0-9]+;|#x[0-9a-fA-F]+;|&[A-Za-z0-9]+;/g, '');
+      if (noEntities.includes(';')) {
+        issues.push(`${block.rel}:${block.startLine + i + 1}: Raw unescaped ";" in sequenceDiagram`);
+      }
+    }
+  } else if (firstLine === 'flowchart' || firstLine === 'flowchart-v2' || firstLine === 'graph') {
+    const pipeRe = /(?:<<-->>|<-->|<--|o--o|x--x|--o|--x|-\.->|-\.-|-->|---|==>|===|~~~)\s*\|(\s*"[^"\n]*"\s*|[^|\n]+)\|/g;
+    const inlineRe = /(?:^|\s)(?:--\s+(.+?)\s+(?:-->|---|--o|--x)|-\.\s+(.+?)\s+\.-+>?|==\s+(.+?)\s+==+>?)(?=\s|$)/g;
+    for (let i = 0; i < rawLines.length; i++) {
+      const l = rawLines[i];
+      if (!l.trim() || l.trim().startsWith('%%')) continue;
+      for (const m of l.matchAll(pipeRe)) {
+        const lbl = m[1].trim();
+        if (!(lbl.startsWith('"') && lbl.endsWith('"') && lbl.length >= 2) && /[{}():\/]/.test(lbl)) {
+          issues.push(`${block.rel}:${block.startLine + i + 1}: Unquoted flowchart edge label |${lbl}|`);
+        }
+      }
+      for (const m of l.matchAll(inlineRe)) {
+        const lbl = (m[1] || m[2] || m[3] || '').trim();
+        if (!(lbl.startsWith('"') && lbl.endsWith('"') && lbl.length >= 2) && /[{}():\/]/.test(lbl)) {
+          issues.push(`${block.rel}:${block.startLine + i + 1}: Unquoted flowchart inline label "${lbl}"`);
+        }
+      }
+    }
+  }
+  return issues;
+}
+
+function pathExistsCaseExactOnDisk(root, targetPath) {
+  const rel = toPosixRel(root, targetPath).replace(/\/+$/, '');
+  if (!rel) return fs.existsSync(root) ? { exists: true, isDir: true, isFile: false } : { exists: false, isDir: false, isFile: false };
+  if (rel.startsWith('..') || path.isAbsolute(rel)) return { exists: false, isDir: false, isFile: false };
+  const parts = rel.split('/');
+  let cur = root;
+  for (const part of parts) {
+    let entries;
+    try {
+      entries = fs.readdirSync(cur);
+    } catch {
+      return { exists: false, isDir: false, isFile: false };
+    }
+    if (!entries.includes(part)) return { exists: false, isDir: false, isFile: false };
+    cur = path.join(cur, part);
+  }
+  try {
+    const st = fs.statSync(cur);
+    return { exists: true, isDir: st.isDirectory(), isFile: st.isFile() };
+  } catch {
+    return { exists: false, isDir: false, isFile: false };
+  }
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
-  const mdFiles = collectMarkdownFiles(opts.root, opts.excludes);
+  const { allFiles, mdFiles } = collectRepoFilesCaseExact(opts.root, opts.excludes);
+  const exactRelList = allFiles.map((f) => f.rel);
+  const exactRelSet = new Set(exactRelList);
 
-  const errors = [];
-  const parsedFiles = new Map();
+  const parsedFilesByRel = new Map();
   const mermaidQueue = [];
+  const errors = [];
 
   for (const file of mdFiles) {
     const rel = toPosixRel(opts.root, file);
@@ -513,25 +720,23 @@ async function main() {
     const headings = extractHeadingSlugs(nonFenceLines);
     const links = extractMarkdownLinks(nonFenceLines);
 
-    parsedFiles.set(file, { rel, headings, links });
+    parsedFilesByRel.set(rel, { file, rel, headings, links });
     for (const block of mermaidBlocks) {
-      mermaidQueue.push({ file, rel, startLine: block.startLine, code: block.code });
+      mermaidQueue.push({ rel, startLine: block.startLine, code: block.code });
     }
   }
 
-  // 1. Mermaid 11.17.2 + JSDOM strict parse & render
   let mermaidChecked = 0;
   if (opts.checkMermaid && mermaidQueue.length > 0) {
+    for (const block of mermaidQueue) {
+      errors.push(...checkMermaidStaticSemantics(block));
+    }
     const runner = await loadMermaidRunner(opts.root, opts.nodeModules);
     if (!runner.available) {
       if (opts.requireMermaid) {
-        errors.push(
-          `Mermaid validation required but mermaid/jsdom could not be loaded (${runner.reason}). Pass --node-modules or set DOCS_LINT_NODE_MODULES.`,
-        );
+        errors.push(`--require-mermaid set (or CI=true) but Mermaid+JSDOM not found (${runner.reason})`);
       } else {
-        console.warn(
-          `[lint-docs] WARN: skipping ${mermaidQueue.length} Mermaid block(s) — mermaid/jsdom not found (${runner.reason})`,
-        );
+        console.warn(`[lint-docs] WARN: Skipping ${mermaidQueue.length} Mermaid diagram(s) (${runner.reason})`);
       }
     } else {
       for (let i = 0; i < mermaidQueue.length; i++) {
@@ -547,11 +752,10 @@ async function main() {
     }
   }
 
-  // 2. Relative links & GitHub heading anchors
   let linksChecked = 0;
   const resolvedLinksByFile = new Map();
 
-  for (const [file, info] of parsedFiles.entries()) {
+  for (const info of parsedFilesByRel.values()) {
     const resolvedSet = new Set();
     resolvedLinksByFile.set(info.rel, resolvedSet);
 
@@ -568,7 +772,7 @@ async function main() {
         }
       }
 
-      const { targetPath, anchor, escapesRoot } = resolveLinkTarget(opts.root, file, target);
+      const { targetPath, anchor, escapesRoot } = resolveLinkTarget(opts.root, info.file, target);
       if (escapesRoot) {
         if (opts.checkLinks) {
           errors.push(`${info.rel}:${link.line}: relative link escapes repository root: '${target}'`);
@@ -576,29 +780,34 @@ async function main() {
         continue;
       }
 
-      const targetRel = toPosixRel(opts.root, targetPath);
-      resolvedSet.add(targetRel);
+      const targetRelRaw = toPosixRel(opts.root, targetPath).replace(/\/+$/, '');
+      const diskInfo = pathExistsCaseExactOnDisk(opts.root, targetPath);
+      const isExactFile = diskInfo.exists && diskInfo.isFile;
+      const isExactDir = diskInfo.exists && diskInfo.isDir;
+      const dirReadmeRel = targetRelRaw ? `${targetRelRaw}/README.md` : 'README.md';
+      const hasDirReadme = isExactDir && pathExistsCaseExactOnDisk(opts.root, path.join(targetPath, 'README.md')).isFile;
+
+      if (targetRelRaw) resolvedSet.add(targetRelRaw);
+      if (hasDirReadme) resolvedSet.add(dirReadmeRel);
 
       if (!opts.checkLinks) continue;
 
-      if (!fs.existsSync(targetPath)) {
-        errors.push(`${info.rel}:${link.line}: broken relative link target '${target}' (missing '${targetRel}')`);
+      if (!isExactFile && !isExactDir) {
+        errors.push(`${info.rel}:${link.line}: broken or case-mismatched relative link target '${target}' (missing '${targetRelRaw}')`);
         continue;
       }
 
-      const stat = fs.statSync(targetPath);
       if (anchor) {
-        let anchorTargetFile = targetPath;
-        if (stat.isDirectory()) {
-          const dirReadme = path.join(targetPath, 'README.md');
-          if (fs.existsSync(dirReadme)) {
-            anchorTargetFile = dirReadme;
+        let anchorTargetRel = targetRelRaw;
+        if (!isExactFile && isExactDir) {
+          if (hasDirReadme) {
+            anchorTargetRel = dirReadmeRel;
           } else {
-            errors.push(`${info.rel}:${link.line}: anchor '#${anchor}' targets directory '${targetRel}' without README.md`);
+            errors.push(`${info.rel}:${link.line}: anchor '#${anchor}' targets directory '${targetRelRaw}' without README.md`);
             continue;
           }
         }
-        const targetInfo = parsedFiles.get(anchorTargetFile);
+        const targetInfo = parsedFilesByRel.get(anchorTargetRel);
         if (targetInfo) {
           let decodedAnchor = anchor;
           try {
@@ -607,29 +816,30 @@ async function main() {
             decodedAnchor = anchor;
           }
           if (!targetInfo.headings.has(decodedAnchor.toLowerCase())) {
-            errors.push(
-              `${info.rel}:${link.line}: missing heading anchor '#${anchor}' in '${targetInfo.rel}'`,
-            );
+            errors.push(`${info.rel}:${link.line}: missing heading anchor '#${anchor}' in '${targetInfo.rel}'`);
           }
         }
       }
     }
   }
 
-  // 3. Index completeness (docs/README.md and docs/specs/README.md)
   if (opts.checkIndexes) {
-    const docsFiles = [...parsedFiles.values()]
+    const docsFiles = [...parsedFilesByRel.values()]
       .map((f) => f.rel)
       .filter((rel) => rel.startsWith('docs/'));
-    const specsFiles = docsFiles.filter(
-      (rel) => rel.startsWith('docs/specs/') && rel !== 'docs/specs/README.md',
+    const specsMdFiles = docsFiles.filter(
+      (rel) =>
+        (rel.startsWith('docs/specs/') && rel !== 'docs/specs/README.md') ||
+        /^docs\/\d{3}-.*\.md$/i.test(rel),
     );
+    const openApiSpecYamls = exactRelList.filter((rel) => /^specs\/v1\/.*\.ya?ml$/i.test(rel));
+    const specsFiles = [...new Set([...specsMdFiles, ...openApiSpecYamls])];
 
     let specsAllCovered = false;
     if (specsFiles.length > 0) {
       const specsReadmeLinks = resolvedLinksByFile.get('docs/specs/README.md');
       if (!specsReadmeLinks) {
-        errors.push('docs/specs/README.md: missing index file required when docs/specs/*.md exists');
+        errors.push('docs/specs/README.md: missing index file required when specs exist');
       } else {
         specsAllCovered = true;
         for (const sf of specsFiles) {
@@ -647,16 +857,10 @@ async function main() {
         errors.push('docs/README.md: missing documentation index file');
       } else {
         const specsReadmeLinkedInDocs = docsReadmeLinks.has('docs/specs/README.md');
+        const specsSet = new Set(specsMdFiles);
         for (const df of docsFiles) {
           if (df === 'docs/README.md') continue;
-          if (
-            df.startsWith('docs/specs/') &&
-            df !== 'docs/specs/README.md' &&
-            specsReadmeLinkedInDocs &&
-            specsAllCovered
-          ) {
-            continue;
-          }
+          if (specsSet.has(df) && specsReadmeLinkedInDocs && specsAllCovered) continue;
           if (!docsReadmeLinks.has(df)) {
             errors.push(`docs/README.md: missing link to '${df}'`);
           }
