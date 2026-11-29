@@ -113,7 +113,7 @@ sequenceDiagram
 
 ### 4.2 `scripts/public-safety.mjs`
 - **Root & File Discovery:** Resolves root via `--root <dir>`, `DOCS_LINT_ROOT`, or `process.cwd()`; supports `--exclude <comma-list>`. Enumerates tracked and untracked non-ignored files via `git ls-files -z --cached --others --exclude-standard` (with recursive directory fallback skipping `.git` and `node_modules`), skipping binary files (`\0`) and detector self-files (`scripts/public-safety.mjs`, `tests/check-workflow-security.test.cjs`).
-- **Enforced Prohibitions:** Rejects RFC1918 IPv4 addresses, macOS `/Users/<name>/` and non-bot Linux `/home/<name>/` paths, private Windows workspace paths, non-reserved `*.local` domains (explicitly allowing `*.svc.cluster.local`, `*.cluster.local`, `.env.local`, `localhost.localdomain`, `*.localhost`), non-reserved email domains (allowing `example.com`, `example.invalid`, `users.noreply.github.com`, `*.example`, `*.invalid`), personal/internal terms, and credential/token/PEM key literals.
+- **Enforced Prohibitions:** Rejects RFC1918 IPv4 addresses, macOS `/Users/<name>/` and non-bot Linux `/home/<name>/` paths, private Windows workspace paths (single-backslash, JS/JSON-escaped double-backslash, and forward-slash forms), non-reserved `*.local` domains (explicitly allowing `*.svc.cluster.local`, `*.cluster.local`, `.env.local`, `localhost.localdomain`, `*.localhost`), non-reserved email domains (allowing `example.com`, `example.invalid`, `users.noreply.github.com`, `*.example`, `*.invalid`), personal/internal terms, and credential/token/PEM key literals.
 
 ## 5. Verification
 - `node tests/check-docs-lint.test.cjs`

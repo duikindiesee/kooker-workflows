@@ -275,3 +275,40 @@ withTempRepo((dir) => {
   assert.match(errOut, /private key material/);
   console.log('PASS public-safety.mjs negative checks (IPs, paths, .local, emails, tokens, PEM)');
 });
+
+// 7. public-safety.mjs rejects JS/JSON-escaped double-backslash & forward-slash Windows paths
+withTempRepo((dir) => {
+  const escapedPaths = {
+    'a.json': JSON.stringify({ p: ['C:', 'infra', 'trees', 'foo'].join('\\') }),
+    'b.json': JSON.stringify({ p: ['D:', 'infra', 'bar'].join('\\') }),
+    'c.json': JSON.stringify({ p: ['C:', 'workstreams', 'app'].join('\\') }),
+    'd.json': JSON.stringify({ p: ['C:', 'kooker', 'repo'].join('\\') }),
+    'e.json': JSON.stringify({ p: ['C:', 'Users', 'alice', 'secret'].join('\\') }),
+    'f.json': JSON.stringify({ p: ['C:', 'kooker'].join('\\') }),
+    'g.txt': ['C:', 'Users', 'alice', 'secret'].join('/'),
+  };
+  writeFiles(dir, escapedPaths);
+
+  const res = runScript(PUBLIC_SAFETY, ['--root', dir]);
+  assert.notEqual(res.status, 0, 'Expected public-safety.mjs to fail on escaped Windows paths');
+  for (const file of Object.keys(escapedPaths)) {
+    assert.match(
+      res.stderr,
+      new RegExp(`${file.replace('.', '\\.')}: private Windows workspace path`),
+      `Expected ${file} to fail private Windows workspace path check`,
+    );
+  }
+  console.log('PASS public-safety.mjs rejects JS/JSON-escaped double-backslash & forward-slash Windows paths');
+});
+
+withTempRepo((dir) => {
+  writeFiles(dir, {
+    'safe.json': JSON.stringify({
+      program: ['C:', 'Program Files', 'nodejs'].join('\\'),
+      infraWord: ['C:', 'infrastructure', 'docs'].join('\\'),
+    }),
+  });
+  const ok = runScript(PUBLIC_SAFETY, ['--root', dir]);
+  assert.equal(ok.status, 0, `Expected non-private Windows paths to pass, got: ${ok.stderr}`);
+  console.log('PASS public-safety.mjs allows unrelated Windows path prefixes');
+});

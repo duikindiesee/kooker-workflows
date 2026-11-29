@@ -106,7 +106,9 @@ const DEFAULT_CREDS_RE = new RegExp(['admin', 'admin'].join('/'));
 const MACOS_USER_RE = new RegExp('/' + 'Users' + '/[A-Za-z0-9._-]+/');
 const LINUX_HOME_RE = new RegExp('/' + 'home' + '/(?!bot(?:/|$))[A-Za-z0-9._-]+/', 'i');
 const WIN_PATH_RE = new RegExp(
-  '[A-Za-z]:[\\\\/](?:' + ['Users', 'infra', 'workstreams', 'kooker'].join('|') + ')(?:[\\\\/]|$)',
+  '[A-Za-z]:(?:\\\\{1,2}|/)(?:' +
+    ['Users', 'infra', 'workstreams', 'kooker'].join('|') +
+    ')(?:\\\\{1,2}|/|\\b|$)',
   'i',
 );
 const RFC1918_RE =
