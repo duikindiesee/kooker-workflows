@@ -734,7 +734,7 @@ async function main() {
     const runner = await loadMermaidRunner(opts.root, opts.nodeModules);
     if (!runner.available) {
       if (opts.requireMermaid) {
-        errors.push(`--require-mermaid set (or CI=true) but Mermaid+JSDOM not found (${runner.reason})`);
+        errors.push(`Mermaid validation required because --require-mermaid / CI is enabled, but ${runner.reason}`);
       } else {
         console.warn(`[lint-docs] WARN: Skipping ${mermaidQueue.length} Mermaid diagram(s) (${runner.reason})`);
       }
