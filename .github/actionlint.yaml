@@ -1,0 +1,9 @@
+self-hosted-runner:
+  labels:
+    - kooker1-org
+    - docker
+
+paths:
+  .github/workflows/gitops-sync.yml:
+    ignore:
+      - '^property "workflow_(ref|sha)" is not defined in object type \{(?:check_run_id: number; )?container: \{id: string; network: string\}; services: \{string => \{id: string; network: string; ports: \{string => string\}\}\}; status: string\}$'

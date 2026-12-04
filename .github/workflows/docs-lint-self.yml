@@ -1,0 +1,28 @@
+# =============================================================================
+# docs-lint-self.yml
+# =============================================================================
+# PURPOSE
+#   Self-test caller for .github/workflows/docs-lint.yml so every push and PR
+#   against kooker-workflows verifies the reusable workflow, Mermaid 11.17.2 +
+#   JSDOM strict rendering, links/anchors, index completeness, and public safety.
+# =============================================================================
+
+name: Docs Lint Self-Check
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions: {}
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  docs-lint:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/docs-lint.yml
+    with:
+      node-version: '22'
