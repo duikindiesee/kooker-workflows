@@ -414,8 +414,8 @@ jobs:
         if: steps.image.outputs.mode == 'digest'
         shell: bash
         env:
-          WORKFLOW_REF: ${{ github.workflow_ref }}
-          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          WORKFLOW_REF: ${{ job.workflow_ref }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
         run: |
           set -euo pipefail
           EXPECTED_REPO="duikindiesee/kooker-workflows"
@@ -451,7 +451,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: duikindiesee/kooker-workflows
-          ref: ${{ github.workflow_sha }}
+          ref: ${{ job.workflow_sha }}
           persist-credentials: false
           path: .shared-workflows
           sparse-checkout: |
@@ -465,7 +465,7 @@ jobs:
         if: steps.image.outputs.mode == 'digest'
         shell: bash
         env:
-          EXPECTED_SHA: ${{ github.workflow_sha }}
+          EXPECTED_SHA: ${{ job.workflow_sha }}
         run: |
           set -euo pipefail
           if [ ! -d ".shared-workflows/.git" ] && [ ! -f ".shared-workflows/.git" ]; then

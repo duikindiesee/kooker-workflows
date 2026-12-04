@@ -1,5 +1,5 @@
 // tests/check-gitops-digest.test.cjs
-// Supplementary contract test suite for automatic digest binding (D01-D22).
+// Supplementary contract test suite for automatic digest binding (D01-D25).
 // Tests static contract expressions, unit parsers, and direct helper calls:
 //   - scripts/lib/kustomize-digest.js
 //   - scripts/update-gitops-digest.mjs
@@ -15,9 +15,69 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 const assert = require('node:assert/strict');
 const yaml = require('./node_modules/yaml');
+
+const bashBin = process.platform === 'win32' ? 'C:\\Program Files\\Git\\bin\\bash.exe' : 'bash';
+const resolvedBash = fs.existsSync(bashBin) ? bashBin : 'bash';
+
+function sha256Hex(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function snapshotTree(dir) {
+  const result = {};
+  for (const file of fs.readdirSync(dir, { recursive: true }).sort()) {
+    const full = path.join(dir, file);
+    const st = fs.lstatSync(full);
+    if (st.isFile()) {
+      result[file.replaceAll('\\', '/')] = { sha: sha256Hex(fs.readFileSync(full)), mode: st.mode & 0o777 };
+    }
+  }
+  return result;
+}
+
+function resolveWorkflowExpr(exprStr, ctx) {
+  assert.equal(typeof exprStr, 'string', `Expected string workflow expression, got ${typeof exprStr}`);
+  const match = /^\$\{\{\s*([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)\s*\}\}$/.exec(exprStr.trim());
+  assert.ok(match, `Unsupported or malformed workflow expression: ${exprStr}`);
+  const [, scope, key] = match;
+  assert.ok(ctx && ctx[scope] && typeof ctx[scope][key] === 'string', `Missing context value for '${scope}.${key}'`);
+  return ctx[scope][key];
+}
+
+function createMockWorkflowBareRepo(tmpDir) {
+  const repoRoot = path.resolve(__dirname, '..');
+  const seedDir = path.join(tmpDir, 'seed-workflows');
+  const bareDir = path.join(tmpDir, 'mock-kooker-workflows.git');
+  fs.mkdirSync(seedDir, { recursive: true });
+  assert.equal(spawnSync('git', ['init', '-b', 'main'], { cwd: seedDir, encoding: 'utf8' }).status, 0);
+  assert.equal(spawnSync('git', ['config', 'user.name', 'Kooker Bot'], { cwd: seedDir, encoding: 'utf8' }).status, 0);
+  assert.equal(spawnSync('git', ['config', 'user.email', 'bot@example.invalid'], { cwd: seedDir, encoding: 'utf8' }).status, 0);
+
+  fs.mkdirSync(path.join(seedDir, '.github/workflows'), { recursive: true });
+  fs.copyFileSync(WORKFLOW_PATH, path.join(seedDir, '.github/workflows/gitops-sync.yml'));
+  fs.cpSync(path.join(repoRoot, 'scripts'), path.join(seedDir, 'scripts'), { recursive: true });
+  fs.mkdirSync(path.join(seedDir, 'tests'), { recursive: true });
+  fs.copyFileSync(path.join(repoRoot, 'tests/package.json'), path.join(seedDir, 'tests/package.json'));
+  fs.copyFileSync(path.join(repoRoot, 'tests/package-lock.json'), path.join(seedDir, 'tests/package-lock.json'));
+
+  assert.equal(spawnSync('git', ['add', '.'], { cwd: seedDir, encoding: 'utf8' }).status, 0);
+  assert.equal(spawnSync('git', ['commit', '-m', 'Seed helper commit'], { cwd: seedDir, encoding: 'utf8' }).status, 0);
+  const requestedCommitSha = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: seedDir, encoding: 'utf8' }).stdout.trim();
+
+  fs.appendFileSync(path.join(seedDir, 'scripts/lib/kustomize-digest.js'), '\n// DECOY_HEAD_COMMIT\n');
+  assert.equal(spawnSync('git', ['add', '.'], { cwd: seedDir, encoding: 'utf8' }).status, 0);
+  assert.equal(spawnSync('git', ['commit', '-m', 'Decoy default HEAD commit'], { cwd: seedDir, encoding: 'utf8' }).status, 0);
+  const decoyCommitSha = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: seedDir, encoding: 'utf8' }).stdout.trim();
+
+  assert.equal(spawnSync('git', ['clone', '--bare', seedDir, bareDir], { encoding: 'utf8' }).status, 0);
+  assert.notEqual(requestedCommitSha, decoyCommitSha);
+  assert.equal(requestedCommitSha.length, 40);
+  return { bareDir, requestedCommitSha, decoyCommitSha };
+}
 
 const {
   validateInputs,
@@ -654,7 +714,347 @@ spec:
   report('D22', 'Shell metacharacters and injected text refused before execution', allRefused, 'accepted injected text');
 }
 
-console.log(`\n=== Acceptance Summary: ${passCount} passed, ${failCount} failed (Target: 22/22) ===`);
+// -----------------------------------------------------------------------------
+// D23: Legitimate cross-repository caller reaches digest validation & update
+// -----------------------------------------------------------------------------
+{
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'd23-callee-identity-'));
+  try {
+    const wfDoc = yaml.parse(workflowText);
+    const steps = wfDoc.jobs.sync.steps;
+    const validateHelperStep = steps.find(s => s.name === 'Validate shared workflow helper identity');
+    const checkoutHelperStep = steps.find(s => s.name === 'Checkout shared workflow helper');
+    const verifyHeadStep = steps.find(s => s.name === 'Verify checked-out helper source HEAD');
+
+    assert.equal(validateHelperStep.env.WORKFLOW_REF, '${{ job.workflow_ref }}');
+    assert.equal(validateHelperStep.env.WORKFLOW_SHA, '${{ job.workflow_sha }}');
+    assert.equal(checkoutHelperStep.with.repository, 'duikindiesee/kooker-workflows');
+    assert.equal(checkoutHelperStep.with.ref, '${{ job.workflow_sha }}');
+    assert.equal(checkoutHelperStep.with['persist-credentials'], false);
+    assert.equal(verifyHeadStep.env.EXPECTED_SHA, '${{ job.workflow_sha }}');
+
+    const { bareDir, requestedCommitSha, decoyCommitSha } = createMockWorkflowBareRepo(tmpDir);
+    const crossRepoCallerCtx = {
+      workflow_ref: 'caller-org/caller-service.example/.github/workflows/release.yml@refs/heads/main',
+      workflow_sha: 'b'.repeat(40),
+    };
+    const calleeCtx = {
+      workflow_ref: 'duikindiesee/kooker-workflows/.github/workflows/gitops-sync.yml@main',
+      workflow_sha: requestedCommitSha,
+    };
+    const wfCtx = { github: crossRepoCallerCtx, job: calleeCtx };
+
+    const resolvedWorkflowRef = resolveWorkflowExpr(validateHelperStep.env.WORKFLOW_REF, wfCtx);
+    const resolvedWorkflowSha = resolveWorkflowExpr(validateHelperStep.env.WORKFLOW_SHA, wfCtx);
+    const resolvedCheckoutRef = resolveWorkflowExpr(checkoutHelperStep.with.ref, wfCtx);
+    const resolvedExpectedSha = resolveWorkflowExpr(verifyHeadStep.env.EXPECTED_SHA, wfCtx);
+
+    const runnerWorkspace = path.join(tmpDir, 'runner-workspace');
+    const targetDir = path.join(runnerWorkspace, 'infra', CANONICAL_KUSTOMIZE_PATH);
+    fs.mkdirSync(targetDir, { recursive: true });
+    fs.writeFileSync(path.join(targetDir, 'deployment.yaml'), `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ${INTENDED_DEPLOYMENT_NAME}
+  namespace: kooker
+spec:
+  template:
+    spec:
+      containers:
+        - name: ${INTENDED_CONTAINER_NAME}
+          image: ${CANONICAL_IMAGE_NAME}:placeholder
+        - name: sidecar
+          image: nginx:1.25.0
+`, 'utf8');
+    fs.writeFileSync(path.join(targetDir, 'kustomization.yaml'), yaml.stringify({ resources: ['deployment.yaml'] }), 'utf8');
+
+    const rValidate = spawnSync(resolvedBash, ['-c', validateHelperStep.run], {
+      cwd: runnerWorkspace,
+      env: { ...process.env, WORKFLOW_REF: resolvedWorkflowRef, WORKFLOW_SHA: resolvedWorkflowSha },
+      encoding: 'utf8',
+    });
+    assert.equal(rValidate.status, 0, `Stage 4 failed: ${rValidate.stderr}`);
+    assert.ok(rValidate.stdout.includes('Verified shared workflow identity'));
+
+    const checkoutDir = path.join(runnerWorkspace, '.shared-workflows');
+    assert.equal(spawnSync('git', ['clone', bareDir, checkoutDir], { encoding: 'utf8' }).status, 0);
+    assert.equal(spawnSync('git', ['checkout', '--detach', resolvedCheckoutRef], { cwd: checkoutDir, encoding: 'utf8' }).status, 0);
+    const checkedOutHead = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: checkoutDir, encoding: 'utf8' }).stdout.trim();
+    assert.equal(checkedOutHead, requestedCommitSha);
+    assert.notEqual(checkedOutHead, decoyCommitSha);
+    assert.notEqual(checkedOutHead, crossRepoCallerCtx.workflow_sha);
+
+    const rHead = spawnSync(resolvedBash, ['-c', verifyHeadStep.run], {
+      cwd: runnerWorkspace,
+      env: { ...process.env, EXPECTED_SHA: resolvedExpectedSha },
+      encoding: 'utf8',
+    });
+    assert.equal(rHead.status, 0, `Stage 5 failed: ${rHead.stderr}`);
+    assert.ok(rHead.stdout.includes('Verified shared workflow helper HEAD matches expected SHA'));
+
+    const validDigest = 'sha256:4444444444444444444444444444444444444444444444444444444444444444';
+    const rCli = spawnSync(process.execPath, [path.join(checkoutDir, 'scripts/update-gitops-digest.mjs')], {
+      cwd: runnerWorkspace,
+      env: {
+        ...process.env,
+        NODE_PATH: path.resolve(__dirname, 'node_modules'),
+        CALLER_REPO: CANONICAL_CALLER_REPO,
+        IMAGE_NAME: CANONICAL_IMAGE_NAME,
+        KUSTOMIZE_PATH: CANONICAL_KUSTOMIZE_PATH,
+        NEW_DIGEST: validDigest,
+        NEW_TAG: '1.14.0',
+        INFRA_DIR: path.join(runnerWorkspace, 'infra'),
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(rCli.status, 0, `update-gitops-digest.mjs failed: ${rCli.stderr}`);
+
+    const rendered = runKustomizeBuild(targetDir);
+    const docs = yaml.parseAllDocuments(rendered).map(d => d.toJSON());
+    const dep = docs.find(r => r.kind === 'Deployment' && r.metadata.name === INTENDED_DEPLOYMENT_NAME);
+    const ok = dep &&
+      dep.spec.template.spec.containers[0].image === `${CANONICAL_IMAGE_NAME}@${validDigest}` &&
+      dep.spec.template.spec.containers[1].image === 'nginx:1.25.0';
+    report('D23', 'Cross-repo caller resolves callee job.workflow_* expressions, checks out callee SHA, and renders pinned digest', ok, 'rendered digest mismatch');
+  } catch (err) {
+    report('D23', 'Cross-repo caller callee identity & digest update', false, err.message);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+// -----------------------------------------------------------------------------
+// D24: Mismatched revision stops before any Infra operation (Stage 4 & Stage 5)
+// -----------------------------------------------------------------------------
+{
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'd24-mismatch-stop-'));
+  try {
+    const wfDoc = yaml.parse(workflowText);
+    const steps = wfDoc.jobs.sync.steps;
+    const validateHelperStep = steps.find(s => s.name === 'Validate shared workflow helper identity');
+    const verifyHeadStep = steps.find(s => s.name === 'Verify checked-out helper source HEAD');
+
+    const { bareDir, requestedCommitSha, decoyCommitSha } = createMockWorkflowBareRepo(tmpDir);
+    const runnerWorkspace = path.join(tmpDir, 'runner-workspace');
+    const infraDir = path.join(runnerWorkspace, 'infra');
+    const targetDir = path.join(infraDir, CANONICAL_KUSTOMIZE_PATH);
+    fs.mkdirSync(targetDir, { recursive: true });
+    fs.writeFileSync(path.join(targetDir, 'deployment.yaml'), `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ${INTENDED_DEPLOYMENT_NAME}
+  namespace: kooker
+spec:
+  template:
+    spec:
+      containers:
+        - name: ${INTENDED_CONTAINER_NAME}
+          image: ${CANONICAL_IMAGE_NAME}:placeholder
+`, 'utf8');
+    fs.writeFileSync(path.join(targetDir, 'kustomization.yaml'), yaml.stringify({ resources: ['deployment.yaml'] }), 'utf8');
+    const infraBeforeSnap = snapshotTree(infraDir);
+
+    // Stage 4 refusal A: caller-context leak / unauthorized workflow_ref
+    const leakedCallerCtx = {
+      workflow_ref: 'caller-org/caller-service.example/.github/workflows/release.yml@refs/heads/main',
+      workflow_sha: 'b'.repeat(40),
+    };
+    const rStage4Leak = spawnSync(resolvedBash, ['-c', validateHelperStep.run], {
+      cwd: runnerWorkspace,
+      env: {
+        ...process.env,
+        WORKFLOW_REF: resolveWorkflowExpr(validateHelperStep.env.WORKFLOW_REF, { github: leakedCallerCtx, job: leakedCallerCtx }),
+        WORKFLOW_SHA: resolveWorkflowExpr(validateHelperStep.env.WORKFLOW_SHA, { github: leakedCallerCtx, job: leakedCallerCtx }),
+      },
+      encoding: 'utf8',
+    });
+    const stage4LeakRefused = rStage4Leak.status !== 0 &&
+      ((rStage4Leak.stdout || '') + (rStage4Leak.stderr || '')).includes('Invalid reusable workflow repository');
+
+    // Stage 4 refusal B: non-40-hex SHA
+    const badShaCtx = {
+      workflow_ref: 'duikindiesee/kooker-workflows/.github/workflows/gitops-sync.yml@main',
+      workflow_sha: 'main',
+    };
+    const rStage4BadSha = spawnSync(resolvedBash, ['-c', validateHelperStep.run], {
+      cwd: runnerWorkspace,
+      env: {
+        ...process.env,
+        WORKFLOW_REF: resolveWorkflowExpr(validateHelperStep.env.WORKFLOW_REF, { github: leakedCallerCtx, job: badShaCtx }),
+        WORKFLOW_SHA: resolveWorkflowExpr(validateHelperStep.env.WORKFLOW_SHA, { github: leakedCallerCtx, job: badShaCtx }),
+      },
+      encoding: 'utf8',
+    });
+    const stage4ShaRefused = rStage4BadSha.status !== 0 &&
+      ((rStage4BadSha.stdout || '') + (rStage4BadSha.stderr || '')).includes('Invalid reusable workflow SHA');
+
+    // Stage 5 refusal: checked-out .shared-workflows HEAD (decoyCommitSha) != EXPECTED_SHA (requestedCommitSha)
+    const validCalleeCtx = {
+      workflow_ref: 'duikindiesee/kooker-workflows/.github/workflows/gitops-sync.yml@main',
+      workflow_sha: requestedCommitSha,
+    };
+    const rStage4Ok = spawnSync(resolvedBash, ['-c', validateHelperStep.run], {
+      cwd: runnerWorkspace,
+      env: {
+        ...process.env,
+        WORKFLOW_REF: resolveWorkflowExpr(validateHelperStep.env.WORKFLOW_REF, { github: leakedCallerCtx, job: validCalleeCtx }),
+        WORKFLOW_SHA: resolveWorkflowExpr(validateHelperStep.env.WORKFLOW_SHA, { github: leakedCallerCtx, job: validCalleeCtx }),
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(rStage4Ok.status, 0);
+
+    const checkoutDir = path.join(runnerWorkspace, '.shared-workflows');
+    assert.equal(spawnSync('git', ['clone', bareDir, checkoutDir], { encoding: 'utf8' }).status, 0);
+    const decoyHead = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: checkoutDir, encoding: 'utf8' }).stdout.trim();
+    assert.equal(decoyHead, decoyCommitSha);
+
+    const rStage5Mismatch = spawnSync(resolvedBash, ['-c', verifyHeadStep.run], {
+      cwd: runnerWorkspace,
+      env: {
+        ...process.env,
+        EXPECTED_SHA: resolveWorkflowExpr(verifyHeadStep.env.EXPECTED_SHA, { github: leakedCallerCtx, job: validCalleeCtx }),
+      },
+      encoding: 'utf8',
+    });
+    const stage5HeadRefused = rStage5Mismatch.status !== 0 &&
+      ((rStage5Mismatch.stdout || '') + (rStage5Mismatch.stderr || '')).includes('Shared workflow helper HEAD mismatch');
+
+    const infraAfterSnap = snapshotTree(infraDir);
+    const infraUnchanged = JSON.stringify(infraBeforeSnap) === JSON.stringify(infraAfterSnap);
+    report('D24', 'Stage 4 and Stage 5 revision mismatches fail closed with zero infra mutation', stage4LeakRefused && stage4ShaRefused && stage5HeadRefused && infraUnchanged, `leak=${stage4LeakRefused}, sha=${stage4ShaRefused}, head=${stage5HeadRefused}, infraUnchanged=${infraUnchanged}`);
+  } catch (err) {
+    report('D24', 'Stage 4 and Stage 5 revision mismatches fail closed', false, err.message);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+// -----------------------------------------------------------------------------
+// D25: Both current caller contracts (kooker-service-ai & kooker-web) in tag mode
+// -----------------------------------------------------------------------------
+{
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'd25-caller-contracts-'));
+  try {
+    const wfDoc = yaml.parse(workflowText);
+    const steps = wfDoc.jobs.sync.steps;
+    const validateImageStep = steps.find(s => s.name === 'Validate the immutable image reference');
+    const holdGateStep = steps.find(s => s.name === 'Enforce release hold and adoption lock');
+    const digestOnlyStepNames = [
+      'Validate shared workflow helper identity',
+      'Checkout shared workflow helper',
+      'Verify checked-out helper source HEAD',
+      'Install pinned parser dependencies',
+    ];
+    for (const stepName of digestOnlyStepNames) {
+      const s = steps.find(st => st.name === stepName);
+      assert.ok(s && s.if === "steps.image.outputs.mode == 'digest'", `${stepName} must be gated on mode == 'digest'`);
+    }
+
+    const callerContracts = [
+      {
+        callerRepo: 'duikindiesee/kooker-service-ai',
+        imageName: 'ghcr.io/duikindiesee/kooker-service-ai',
+        newTag: '1.56.2',
+        kustomizePath: 'manifests/overlays/develop/kooker-service-ai',
+        deploymentName: 'kooker-service-ai',
+      },
+      {
+        callerRepo: 'duikindiesee/kooker-web',
+        imageName: 'ghcr.io/duikindiesee/kooker-web',
+        newTag: '2.4.0',
+        kustomizePath: 'manifests/overlays/develop/kooker-web',
+        deploymentName: 'kooker-web',
+      },
+    ];
+
+    let allCallersPassed = true;
+    for (const c of callerContracts) {
+      const wsDir = path.join(tmpDir, c.deploymentName);
+      const targetDir = path.join(wsDir, 'infra', c.kustomizePath);
+      fs.mkdirSync(targetDir, { recursive: true });
+      fs.writeFileSync(path.join(targetDir, 'deployment.yaml'), `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ${c.deploymentName}
+  namespace: kooker
+spec:
+  template:
+    spec:
+      containers:
+        - name: ${c.deploymentName}
+          image: ${c.imageName}:placeholder
+`, 'utf8');
+      const kustFile = path.join(targetDir, 'kustomization.yaml');
+      fs.writeFileSync(kustFile, yaml.stringify({ resources: ['deployment.yaml'] }), 'utf8');
+
+      const ghOutFile = path.join(wsDir, 'github_output.txt');
+      fs.writeFileSync(ghOutFile, '', 'utf8');
+
+      const rVal = spawnSync(resolvedBash, ['-c', validateImageStep.run], {
+        cwd: wsDir,
+        env: {
+          ...process.env,
+          GITHUB_OUTPUT: ghOutFile.replaceAll('\\', '/'),
+          IMAGE_NAME: c.imageName,
+          NEW_TAG: c.newTag,
+          NEW_DIGEST: '',
+          CALLER_REPO: c.callerRepo,
+          KUSTOMIZE_PATH: c.kustomizePath,
+          TARGET_BRANCH: 'main',
+        },
+        encoding: 'utf8',
+      });
+      assert.equal(rVal.status, 0, `${c.callerRepo} validate failed: ${rVal.stderr}`);
+
+      const outLines = fs.readFileSync(ghOutFile, 'utf8').split(/\r?\n/);
+      const outputs = {};
+      for (const line of outLines) {
+        const eq = line.indexOf('=');
+        if (eq !== -1) outputs[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
+      }
+      assert.equal(outputs.mode, 'tag', `${c.callerRepo} must evaluate mode=tag`);
+      assert.equal(outputs.digest, '', `${c.callerRepo} must evaluate empty digest`);
+      assert.equal(outputs.reference, `${c.imageName}:${c.newTag}`);
+
+      // Digest helper steps are skipped when mode !== 'digest'
+      assert.notEqual(outputs.mode, 'digest');
+
+      const rHold = spawnSync(resolvedBash, ['-c', holdGateStep.run], {
+        cwd: wsDir,
+        env: {
+          ...process.env,
+          INFRA_DIR: 'infra',
+          KUSTOMIZE_PATH: c.kustomizePath,
+          IMAGE_NAME: c.imageName,
+          NEW_TAG: c.newTag,
+        },
+        encoding: 'utf8',
+      });
+      assert.equal(rHold.status, 0, `${c.callerRepo} hold gate failed: ${rHold.stderr}`);
+
+      // Apply tag-mode kustomization image pin & verify real kubectl kustomize render
+      const kustObj = yaml.parse(fs.readFileSync(kustFile, 'utf8'));
+      kustObj.images = [{ name: c.imageName, newName: c.imageName, newTag: c.newTag }];
+      fs.writeFileSync(kustFile, yaml.stringify(kustObj), 'utf8');
+
+      const rendered = runKustomizeBuild(targetDir);
+      const parsed = yaml.parseAllDocuments(rendered).map(d => d.toJSON());
+      const dep = parsed.find(r => r.kind === 'Deployment' && r.metadata.name === c.deploymentName);
+      if (!dep || dep.spec.template.spec.containers[0].image !== `${c.imageName}:${c.newTag}`) {
+        allCallersPassed = false;
+      }
+    }
+
+    report('D25', 'Current kooker-service-ai (1.56.2) and kooker-web (2.4.0) tag-mode caller contracts pass and render', allCallersPassed, 'tag render mismatch');
+  } catch (err) {
+    report('D25', 'Current caller contracts tag mode', false, err.message);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+console.log(`\n=== Acceptance Summary: ${passCount} passed, ${failCount} failed (Target: 25/25) ===`);
 if (failCount > 0) {
   process.exit(1);
 }

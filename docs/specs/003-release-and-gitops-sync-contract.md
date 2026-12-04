@@ -17,7 +17,7 @@
 
 ## 3. `gitops-sync.yml` & CityLife Adoption Lock (`D01`–`D22`)
 - Enforces `check-adoption-lock.sh` / inline release-hold barrier on `manifests/overlays/develop/citylife` and `manifests/overlays/develop/citylife-server` across all canonicalized path spellings before any mutation, PR creation, or approval.
-- In `digest` mode (`duikindiesee/sportifine-server` only), verifies remote root OCI manifest digest under bounded 30s timeout and 64KB/16KB output caps, verifies reusable workflow identity via `github.workflow_ref` + `github.workflow_sha` and checked-out `.shared-workflows` HEAD, renders pre/post Kustomize manifests via `scripts/update-gitops-digest.mjs`, and rolls back atomically on unrelated mutation.
+- In `digest` mode (`duikindiesee/sportifine-server` only), verifies remote root OCI manifest digest under bounded 30s timeout and 64KB/16KB output caps, verifies reusable workflow identity via `job.workflow_ref` + `job.workflow_sha` and checked-out `.shared-workflows` HEAD, renders pre/post Kustomize manifests via `scripts/update-gitops-digest.mjs`, and rolls back atomically on unrelated mutation.
 - In `tag` mode, validates `kustomize_path` and `target_branch`, verifies `kustomization.yaml` is not a symlink, quotes paths and image arguments (`cd -- "$TARGET_CANONICAL"`, `kustomize edit set image "${IMAGE_NAME}=${IMAGE_NAME}:${NEW_TAG}"`), scopes `git add -- "${CANONICAL_KUSTOMIZE_PATH}"`, validates single-line `https://` `$PR_URL`, and enforces dual-identity PR creation (`MAVEN_PUBLISH_TOKEN`) + approval/merge (`GITOPS_APPROVER_TOKEN`).
 
 ## 4. Operational & Retention Workflows
