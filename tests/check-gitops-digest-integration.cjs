@@ -2766,16 +2766,34 @@ function runHelperIdentityCase({
   }
 }
 
-// 4a. Static checkout step YAML declaration assertion
+function resolveWorkflowExpr(exprStr, ctx) {
+  assert.equal(typeof exprStr, 'string', `Expected string workflow expression, got ${typeof exprStr}`);
+  const match = /^\$\{\{\s*([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)\s*\}\}$/.exec(exprStr.trim());
+  assert.ok(match, `Unsupported or malformed workflow expression: ${exprStr}`);
+  const [, scope, key] = match;
+  assert.ok(ctx && ctx[scope] && typeof ctx[scope][key] === 'string', `Missing context value for '${scope}.${key}'`);
+  return ctx[scope][key];
+}
+
+// 4a. Static helper identity, checkout, and HEAD verification YAML declaration assertions
 {
+  const validateHelperStep = workflowDoc.jobs.sync.steps.find(s => s.name === 'Validate shared workflow helper identity');
+  assert.ok(validateHelperStep && validateHelperStep.env, 'Validate shared workflow helper identity step must exist in workflow');
+  assert.equal(validateHelperStep.env.WORKFLOW_REF, '${{ job.workflow_ref }}');
+  assert.equal(validateHelperStep.env.WORKFLOW_SHA, '${{ job.workflow_sha }}');
+
   const checkoutStep = workflowDoc.jobs.sync.steps.find(s => s.name === 'Checkout shared workflow helper');
   assert.ok(checkoutStep, 'Checkout shared workflow helper step must exist in workflow');
   assert.equal(checkoutStep.with.repository, 'duikindiesee/kooker-workflows');
-  assert.equal(checkoutStep.with.ref, '${{ github.workflow_sha }}');
+  assert.equal(checkoutStep.with.ref, '${{ job.workflow_sha }}');
   assert.equal(checkoutStep.with['persist-credentials'], false);
   assert.equal(checkoutStep.with.path, '.shared-workflows');
   assert.ok(checkoutStep.with['sparse-checkout'].includes('scripts/lib'));
   assert.ok(checkoutStep.with['sparse-checkout'].includes('scripts/update-gitops-digest.mjs'));
+
+  const verifyHeadStep = workflowDoc.jobs.sync.steps.find(s => s.name === 'Verify checked-out helper source HEAD');
+  assert.ok(verifyHeadStep && verifyHeadStep.env, 'Verify checked-out helper source HEAD step must exist in workflow');
+  assert.equal(verifyHeadStep.env.EXPECTED_SHA, '${{ job.workflow_sha }}');
 }
 
 // 4b. Step 1: Validate shared workflow helper identity cases
@@ -2959,11 +2977,30 @@ function runValidHelperOfflineChainCase() {
 
     const infraBeforeSnap = snapshotTree(path.join(runnerWorkspace, 'infra'));
 
+    // Resolve all 4 parsed YAML expressions against cross-repo caller + callee contexts
+    const crossRepoCallerCtx = {
+      workflow_ref: 'caller-org/caller-service.example/.github/workflows/release.yml@refs/heads/main',
+      workflow_sha: 'b'.repeat(40)
+    };
+    const calleeCtx = {
+      workflow_ref: 'duikindiesee/kooker-workflows/.github/workflows/gitops-sync.yml@main',
+      workflow_sha: requestedCommitSha
+    };
+    const wfExprCtx = { github: crossRepoCallerCtx, job: calleeCtx };
+    const validateHelperStep = workflowDoc.jobs.sync.steps.find(s => s.name === 'Validate shared workflow helper identity');
+    const checkoutHelperStep = workflowDoc.jobs.sync.steps.find(s => s.name === 'Checkout shared workflow helper');
+    const verifyHeadStep = workflowDoc.jobs.sync.steps.find(s => s.name === 'Verify checked-out helper source HEAD');
+
+    const resolvedWorkflowRef = resolveWorkflowExpr(validateHelperStep.env.WORKFLOW_REF, wfExprCtx);
+    const resolvedWorkflowSha = resolveWorkflowExpr(validateHelperStep.env.WORKFLOW_SHA, wfExprCtx);
+    const resolvedCheckoutRef = resolveWorkflowExpr(checkoutHelperStep.with.ref, wfExprCtx);
+    const resolvedExpectedSha = resolveWorkflowExpr(verifyHeadStep.env.EXPECTED_SHA, wfExprCtx);
+
     // Step A: Execute actual Validate shared workflow helper identity step
     const valEnv = {
       ...process.env,
-      WORKFLOW_REF: 'duikindiesee/kooker-workflows/.github/workflows/gitops-sync.yml@main',
-      WORKFLOW_SHA: requestedCommitSha
+      WORKFLOW_REF: resolvedWorkflowRef,
+      WORKFLOW_SHA: resolvedWorkflowSha
     };
     const r1 = spawnSync('/bin/bash', ['-c', STEP_VALIDATE_HELPER], {
       cwd: runnerWorkspace,
@@ -2982,18 +3019,19 @@ function runValidHelperOfflineChainCase() {
     const cloneInitialHead = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: checkoutTarget, encoding: 'utf8' }).stdout.trim();
     assert.equal(cloneInitialHead, decoyCommitSha, 'Clone without ref selection initially points to decoy default branch HEAD');
 
-    // 2) Explicit actions/checkout ref checkout: git checkout --detach <requestedCommitSha>
-    const checkoutArgv = ['checkout', '--detach', requestedCommitSha];
+    // 2) Explicit actions/checkout ref checkout: git checkout --detach <resolvedCheckoutRef>
+    const checkoutArgv = ['checkout', '--detach', resolvedCheckoutRef];
     const r2Checkout = spawnSync('git', checkoutArgv, { cwd: checkoutTarget, encoding: 'utf8' });
     assert.equal(r2Checkout.status, 0, `Checkout of requested SHA failed: ${r2Checkout.stderr}`);
     const finalCheckedOutHead = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: checkoutTarget, encoding: 'utf8' }).stdout.trim();
 
     assert.equal(finalCheckedOutHead, requestedCommitSha, 'Final checked out HEAD must exactly equal requested SHA');
     assert.notEqual(finalCheckedOutHead, decoyCommitSha, 'Final checked out HEAD must not be decoy commit');
+    assert.notEqual(finalCheckedOutHead, crossRepoCallerCtx.workflow_sha, 'Final checked out HEAD must not be caller SHA');
 
     trace.push({
       stage: '2_emulated_actions_checkout',
-      requested_ref: requestedCommitSha,
+      requested_ref: resolvedCheckoutRef,
       clone_initial_head: cloneInitialHead,
       decoy_head: decoyCommitSha,
       checkout_argv: ['git', ...checkoutArgv],
@@ -3014,7 +3052,7 @@ function runValidHelperOfflineChainCase() {
     // Step C: Execute actual Verify checked-out helper source HEAD step
     const headEnv = {
       ...process.env,
-      EXPECTED_SHA: requestedCommitSha
+      EXPECTED_SHA: resolvedExpectedSha
     };
     const r3 = spawnSync('/bin/bash', ['-c', STEP_VERIFY_HELPER_HEAD], {
       cwd: runnerWorkspace,
@@ -3447,8 +3485,17 @@ runConnectedHelperNegativeChainCase({
 
 function runControlledWorkflowChainCase({
   name,
-  chainFault = null, // null | 'legacy_omitted_digest' | 'empty_digest_tag_mode' | 'citylife_hold' | 'citylife_hold_malformed' | 'citylife_hold_valid' | 'approver_token_missing' | 'review_denied' | 'merge_blocked' | 'registry_nonzero_exit' | 'registry_malformed_json'
-  expectedFailureStage = null, // null | '1_validate_image' | '2_prove_image_registry' | '3_hold_gate' | '7_open_pr' | '8_approve_and_merge'
+  callerRepo = null,
+  imageName = null,
+  newTag = '1.14.0',
+  kustomizePath = null,
+  targetBranch = 'main',
+  deploymentName = null,
+  containerName = null,
+  callerWorkflowCtx = null,
+  calleeWorkflowCtx = null,
+  chainFault = null, // null | 'legacy_omitted_digest' | 'empty_digest_tag_mode' | 'citylife_hold' | 'citylife_hold_malformed' | 'citylife_hold_valid' | 'helper_identity_caller_leak' | 'helper_head_mismatch' | 'approver_token_missing' | 'review_denied' | 'merge_blocked' | 'registry_nonzero_exit' | 'registry_malformed_json'
+  expectedFailureStage = null, // null | '1_validate_image' | '2_prove_image_registry' | '3_hold_gate' | '4_validate_helper_identity' | '5_verify_helper_head' | '7_open_pr' | '8_approve_and_merge'
   expectedDiagnosticSubstr = ''
 }) {
   const fullName = `Workflow chain - ${name}`;
@@ -3480,9 +3527,16 @@ function runControlledWorkflowChainCase({
     spawnSync('git', ['commit', '-m', 'Init helper repo'], { cwd: remoteHelperDir });
     const actualValidCommitSha = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: remoteHelperDir, encoding: 'utf8' }).stdout.trim();
 
+    // Add decoy second commit so default HEAD != actualValidCommitSha
+    fs.appendFileSync(path.join(remoteHelperDir, 'scripts/lib/kustomize-digest.js'), '\n// DECOY_CHAIN_COMMIT\n');
+    spawnSync('git', ['add', '.'], { cwd: remoteHelperDir });
+    spawnSync('git', ['commit', '-m', 'Decoy helper commit'], { cwd: remoteHelperDir });
+    const decoyHelperSha = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: remoteHelperDir, encoding: 'utf8' }).stdout.trim();
+    assert.notEqual(decoyHelperSha, actualValidCommitSha, 'Decoy helper SHA must differ from valid commit SHA');
+
     // 2. Synthetic local bare git repository representing origin for kooker-infra
     const infraOriginDir = path.join(tmpDir, 'mock-kooker-infra.git');
-    spawnSync('git', ['init', '--bare', '-b', 'main', infraOriginDir]);
+    spawnSync('git', ['init', '--bare', '-b', targetBranch, infraOriginDir]);
 
     // 3. Runner workspace
     const runnerWorkspace = path.join(tmpDir, 'runner-workspace');
@@ -3498,9 +3552,15 @@ function runControlledWorkflowChainCase({
     const isCityLifeFault = (chainFault === 'citylife_hold' || chainFault === 'citylife_hold_malformed' || chainFault === 'citylife_hold_valid');
     const isTagMode = (chainFault === 'legacy_omitted_digest' || chainFault === 'empty_digest_tag_mode' || isCityLifeFault);
 
-    const canonicalPath = isCityLifeFault
+    const canonicalPath = kustomizePath || (isCityLifeFault
       ? 'manifests/overlays/develop/citylife'
-      : 'manifests/overlays/develop/sportifine-server';
+      : 'manifests/overlays/develop/sportifine-server');
+    const targetDeploymentName = deploymentName || (isCityLifeFault ? 'citylife' : 'sportifine-server');
+    const targetContainerName = containerName || (isCityLifeFault ? 'citylife' : 'sportifine-server');
+    const targetImageName = imageName || (isCityLifeFault ? 'ghcr.io/duikindiesee/citylife' : 'ghcr.io/duikindiesee/sportifine-server');
+    const targetCallerRepo = callerRepo || (isCityLifeFault ? 'duikindiesee/citylife' : 'duikindiesee/sportifine-server');
+    const targetTag = newTag;
+
     const targetDir = path.join(infraDir, canonicalPath);
     fs.mkdirSync(targetDir, { recursive: true });
 
@@ -3508,7 +3568,7 @@ function runControlledWorkflowChainCase({
       apiVersion: 'apps/v1',
       kind: 'Deployment',
       metadata: {
-        name: isCityLifeFault ? 'citylife' : 'sportifine-server',
+        name: targetDeploymentName,
         namespace: 'kooker'
       },
       spec: {
@@ -3516,10 +3576,8 @@ function runControlledWorkflowChainCase({
           spec: {
             containers: [
               {
-                name: isCityLifeFault ? 'citylife' : 'sportifine-server',
-                image: isCityLifeFault
-                  ? 'ghcr.io/duikindiesee/citylife:placeholder'
-                  : 'ghcr.io/duikindiesee/sportifine-server:placeholder',
+                name: targetContainerName,
+                image: `${targetImageName}:placeholder`,
                 env: [{ name: 'ENV', value: 'develop' }]
               },
               { name: 'cache', image: 'nginx:1.25' }
@@ -3548,7 +3606,7 @@ function runControlledWorkflowChainCase({
 
     spawnSync('git', ['add', '.'], { cwd: infraDir });
     spawnSync('git', ['commit', '-m', 'Initial infra layout'], { cwd: infraDir });
-    spawnSync('git', ['push', 'origin', 'main'], { cwd: infraDir });
+    spawnSync('git', ['push', 'origin', targetBranch], { cwd: infraDir });
 
     const infraBeforeSnap = snapshotTree(infraDir);
 
@@ -3759,17 +3817,16 @@ exit 0
     // STAGE 1: Actual "Validate the immutable image reference" Step
     // -------------------------------------------------------------------------
     const targetDigest = isTagMode ? '' : ('sha256:' + 'a'.repeat(64));
-    const targetImageName = isCityLifeFault ? 'ghcr.io/duikindiesee/citylife' : 'ghcr.io/duikindiesee/sportifine-server';
-    const targetCallerRepo = isCityLifeFault ? 'duikindiesee/citylife' : 'duikindiesee/sportifine-server';
 
     const stage1Env = {
       ...process.env,
       GITHUB_OUTPUT: githubOutput,
       CALLER_REPO: targetCallerRepo,
       IMAGE_NAME: targetImageName,
-      NEW_TAG: '1.14.0',
+      NEW_TAG: targetTag,
       NEW_DIGEST: (chainFault === 'legacy_omitted_digest') ? '' : targetDigest,
-      KUSTOMIZE_PATH: canonicalPath
+      KUSTOMIZE_PATH: canonicalPath,
+      TARGET_BRANCH: targetBranch
     };
 
     const r1 = spawnSync('/bin/bash', ['-c', STEP_VALIDATE], {
@@ -3812,7 +3869,7 @@ exit 0
         ...process.env,
         PATH: `${binDir}:${process.env.PATH}`,
         MODE: activeMode,
-        IMAGE_REFERENCE: `${targetImageName}:1.14.0`,
+        IMAGE_REFERENCE: `${targetImageName}:${targetTag}`,
         EXPECTED_DIGEST: targetDigest,
         DOCKER_FAULT: chainFault // passes 'registry_nonzero_exit', 'registry_malformed_json', etc. to fake docker stub
       };
@@ -3842,7 +3899,7 @@ exit 0
         INFRA_DIR: 'infra',
         KUSTOMIZE_PATH: canonicalPath,
         IMAGE_NAME: targetImageName,
-        NEW_TAG: '1.14.0'
+        NEW_TAG: targetTag
       };
       const r3 = spawnSync('/bin/bash', ['-c', STEP_HOLD], {
         cwd: runnerWorkspace,
@@ -3861,6 +3918,25 @@ exit 0
       }
     }
 
+    // Resolve Stage 4/5 contexts dynamically from parsed YAML expressions
+    const validateHelperStepDoc = workflowDoc.jobs.sync.steps.find(s => s.name === 'Validate shared workflow helper identity');
+    const checkoutHelperStepDoc = workflowDoc.jobs.sync.steps.find(s => s.name === 'Checkout shared workflow helper');
+    const verifyHeadStepDoc = workflowDoc.jobs.sync.steps.find(s => s.name === 'Verify checked-out helper source HEAD');
+    const effectiveCallerCtx = callerWorkflowCtx || {
+      workflow_ref: 'caller-org/caller-service.example/.github/workflows/release.yml@refs/heads/main',
+      workflow_sha: 'b'.repeat(40)
+    };
+    const effectiveCalleeCtx = calleeWorkflowCtx || (chainFault === 'helper_identity_caller_leak'
+      ? {
+          workflow_ref: 'caller-org/caller-service.example/.github/workflows/release.yml@refs/heads/main',
+          workflow_sha: 'b'.repeat(40)
+        }
+      : {
+          workflow_ref: 'duikindiesee/kooker-workflows/.github/workflows/gitops-sync.yml@main',
+          workflow_sha: actualValidCommitSha
+        });
+    const wfExprCtx = { github: effectiveCallerCtx, job: effectiveCalleeCtx };
+
     // -------------------------------------------------------------------------
     // STAGE 4: Actual "Validate shared workflow helper identity" Step
     // (Only executed if activeMode === 'digest' as per workflow `if: steps.image.outputs.mode == 'digest'`)
@@ -3868,8 +3944,8 @@ exit 0
     if (!actualFailureStage && activeMode === 'digest') {
       const stage4Env = {
         ...process.env,
-        WORKFLOW_REF: 'duikindiesee/kooker-workflows/.github/workflows/gitops-sync.yml@main',
-        WORKFLOW_SHA: actualValidCommitSha
+        WORKFLOW_REF: resolveWorkflowExpr(validateHelperStepDoc.env.WORKFLOW_REF, wfExprCtx),
+        WORKFLOW_SHA: resolveWorkflowExpr(validateHelperStepDoc.env.WORKFLOW_SHA, wfExprCtx)
       };
       const r4 = spawnSync('/bin/bash', ['-c', STEP_VALIDATE_HELPER], {
         cwd: runnerWorkspace,
@@ -3896,13 +3972,21 @@ exit 0
       const checkoutTarget = path.join(runnerWorkspace, '.shared-workflows');
       const rCloneHelper = spawnSync('git', ['clone', remoteHelperDir, checkoutTarget], { encoding: 'utf8' });
       assert.equal(rCloneHelper.status, 0, `Helper clone failed: ${rCloneHelper.stderr}`);
+      const resolvedCheckoutRef = resolveWorkflowExpr(checkoutHelperStepDoc.with.ref, wfExprCtx);
+      if (chainFault === 'helper_head_mismatch') {
+        const rDetachedDecoy = spawnSync('git', ['checkout', '--detach', decoyHelperSha], { cwd: checkoutTarget, encoding: 'utf8' });
+        assert.equal(rDetachedDecoy.status, 0, `Decoy checkout failed: ${rDetachedDecoy.stderr}`);
+      } else {
+        const rDetachedValid = spawnSync('git', ['checkout', '--detach', resolvedCheckoutRef], { cwd: checkoutTarget, encoding: 'utf8' });
+        assert.equal(rDetachedValid.status, 0, `Helper ref checkout failed: ${rDetachedValid.stderr}`);
+      }
       try {
         fs.symlinkSync(path.join(REPO_ROOT, 'tests/node_modules'), path.join(checkoutTarget, 'tests/node_modules'));
       } catch {}
 
       const stage5Env = {
         ...process.env,
-        EXPECTED_SHA: actualValidCommitSha
+        EXPECTED_SHA: resolveWorkflowExpr(verifyHeadStepDoc.env.EXPECTED_SHA, wfExprCtx)
       };
       const r5 = spawnSync('/bin/bash', ['-c', STEP_VERIFY_HELPER_HEAD], {
         cwd: runnerWorkspace,
@@ -3934,7 +4018,7 @@ exit 0
         IMAGE_NAME: targetImageName,
         KUSTOMIZE_PATH: canonicalPath,
         NEW_DIGEST: targetDigest,
-        NEW_TAG: '1.14.0',
+        NEW_TAG: targetTag,
         INFRA_DIR: 'infra'
       };
       const r6 = spawnSync('/bin/bash', ['-c', STEP_UPDATE], {
@@ -3969,9 +4053,9 @@ exit 0
         IMAGE_NAME: targetImageName,
         KUSTOMIZE_PATH: canonicalPath,
         NEW_DIGEST: targetDigest,
-        NEW_TAG: '1.14.0',
+        NEW_TAG: targetTag,
         RUN_ID: '777001',
-        TARGET_BRANCH: 'main'
+        TARGET_BRANCH: targetBranch
       };
       const r7 = spawnSync('/bin/bash', ['-c', STEP_PR], {
         cwd: runnerWorkspace,
@@ -4126,11 +4210,13 @@ exit 0
       assert.equal(targetIdentities.length, 1, 'Exactly one target container identity must match');
 
       if (activeMode === 'digest') {
-        assert.equal(targetIdentities[0].image, `ghcr.io/duikindiesee/sportifine-server@${targetDigest}`);
+        assert.equal(targetIdentities[0].image, `${targetImageName}@${targetDigest}`);
       } else {
-        assert.equal(targetIdentities[0].image, `ghcr.io/duikindiesee/sportifine-server:1.14.0`);
+        assert.equal(targetIdentities[0].image, `${targetImageName}:${targetTag}`);
+        assert.ok(!trace.some(t => t.stage === '4_validate_helper_identity'), 'Tag mode must skip helper identity step');
+        assert.ok(!trace.some(t => t.stage === '5_verify_helper_head'), 'Tag mode must skip helper HEAD verification step');
       }
-      assert.equal(targetIdentities[0].containerName, 'sportifine-server');
+      assert.equal(targetIdentities[0].containerName, targetContainerName);
       assert.equal(targetIdentities[0].resourceKey, expectedPreResourceKey);
 
       // Verify semantic equality when target image is masked (preserves env, sidecars, namespace, etc.)
@@ -4141,8 +4227,8 @@ exit 0
       assert.deepEqual(maskedFinalDoc, maskedBeforeDoc, 'Unrelated resource semantics (env, sidecars, metadata) must be strictly preserved across update');
 
       // Verify unrelated sidecar preserved explicitly
-      const depDoc = docsByKey.get('Deployment/kooker/sportifine-server');
-      assert.ok(depDoc, 'sportifine-server Deployment must be in rendered output');
+      const depDoc = docsByKey.get(`Deployment/kooker/${targetDeploymentName}`);
+      assert.ok(depDoc, `${targetDeploymentName} Deployment must be in rendered output`);
       const containers = depDoc.spec.template.spec.containers;
       const sidecar = containers.find(c => c.name === 'cache');
       assert.ok(sidecar, 'Sidecar cache container must be preserved');
@@ -4151,10 +4237,10 @@ exit 0
       // Verify Docker inspect was called with exact canonical arguments (exactly 1 call)
       assert.equal(dockerNulCalls.length, 1, `Expected exactly 1 docker inspect call, got ${dockerNulCalls.length}`);
       if (activeMode === 'digest') {
-        const expectedDockerArgs = ['buildx', 'imagetools', 'inspect', '--format', '{{json .Manifest}}', `${targetImageName}:1.14.0`];
+        const expectedDockerArgs = ['buildx', 'imagetools', 'inspect', '--format', '{{json .Manifest}}', `${targetImageName}:${targetTag}`];
         assert.deepEqual(dockerNulCalls[0], expectedDockerArgs, 'Docker inspect arguments must match canonical buildx specification');
       } else {
-        const expectedDockerArgs = ['buildx', 'imagetools', 'inspect', `${targetImageName}:1.14.0`];
+        const expectedDockerArgs = ['buildx', 'imagetools', 'inspect', `${targetImageName}:${targetTag}`];
         assert.deepEqual(dockerNulCalls[0], expectedDockerArgs, 'Docker inspect arguments must match tag mode specification');
       }
 
@@ -4168,9 +4254,20 @@ exit 0
       assert.ok(ghMergeCalls[0].startsWith('GH_CALL:TOKEN=SYNTHETIC_APPROVER_TOKEN:pr merge'), `pr merge must use approver token: ${ghMergeCalls[0]}`);
     } else {
       // For failures occurring before PR/merge, assert no merge and infra integrity preserved as expected
-      if (expectedFailureStage === '2_prove_image_registry' || expectedFailureStage === '3_hold_gate') {
+      if (
+        expectedFailureStage === '2_prove_image_registry' ||
+        expectedFailureStage === '3_hold_gate' ||
+        expectedFailureStage === '4_validate_helper_identity' ||
+        expectedFailureStage === '5_verify_helper_head'
+      ) {
         assert.deepEqual(infraAfterSnap, infraBeforeSnap, 'Early refusal must leave infra untouched');
+        assert.ok(!trace.some(t => t.stage === '6_update_kustomize'), 'Kustomize update step must NOT be reached on early refusal');
         assert.ok(!prStepExecuted, 'PR step must NOT be reached on early refusal');
+        assert.equal(ghTrace.length, 0, 'Zero gh calls must occur on early refusal');
+        assert.ok(
+          !gitTrace.some(c => c.startsWith('GIT_CALL:commit') || c.startsWith('GIT_CALL:push')),
+          'Zero git commit or push calls must occur on early refusal'
+        );
       }
       if (expectedFailureStage === '8_approve_and_merge') {
         assert.ok(prStepExecuted, 'PR was opened but approver gate refused merge');
@@ -4283,6 +4380,52 @@ runControlledWorkflowChainCase({
   chainFault: 'merge_blocked',
   expectedFailureStage: '8_approve_and_merge',
   expectedDiagnosticSubstr: 'Could not merge deploy PR after 3 attempts'
+});
+
+// 12. Helper identity caller-context mismatch stops before any infra mutation or PR write
+runControlledWorkflowChainCase({
+  name: 'helper identity mismatch stops before any infra or PR operation',
+  chainFault: 'helper_identity_caller_leak',
+  expectedFailureStage: '4_validate_helper_identity',
+  expectedDiagnosticSubstr: "Invalid reusable workflow repository: 'caller-org/caller-service.example'"
+});
+
+// 13. Helper checked-out HEAD mismatch stops before any infra mutation or PR write
+runControlledWorkflowChainCase({
+  name: 'helper checked-out HEAD mismatch stops before any infra or PR operation',
+  chainFault: 'helper_head_mismatch',
+  expectedFailureStage: '5_verify_helper_head',
+  expectedDiagnosticSubstr: 'Shared workflow helper HEAD mismatch'
+});
+
+// 14. Current caller contract (kooker-service-ai, mode=tag) completes tag update and PR merge
+runControlledWorkflowChainCase({
+  name: 'kooker-service-ai caller contract reaches tag update and PR merge',
+  callerRepo: 'duikindiesee/kooker-service-ai',
+  imageName: 'ghcr.io/duikindiesee/kooker-service-ai',
+  newTag: '1.56.2',
+  kustomizePath: 'manifests/overlays/develop/kooker-service-ai',
+  targetBranch: 'main',
+  deploymentName: 'kooker-service-ai',
+  containerName: 'kooker-service-ai',
+  chainFault: 'legacy_omitted_digest',
+  expectedFailureStage: null,
+  expectedDiagnosticSubstr: ''
+});
+
+// 15. Current caller contract (kooker-web, mode=tag) completes tag update and PR merge
+runControlledWorkflowChainCase({
+  name: 'kooker-web caller contract reaches tag update and PR merge',
+  callerRepo: 'duikindiesee/kooker-web',
+  imageName: 'ghcr.io/duikindiesee/kooker-web',
+  newTag: '2.4.0',
+  kustomizePath: 'manifests/overlays/develop/kooker-web',
+  targetBranch: 'main',
+  deploymentName: 'kooker-web',
+  containerName: 'kooker-web',
+  chainFault: 'legacy_omitted_digest',
+  expectedFailureStage: null,
+  expectedDiagnosticSubstr: ''
 });
 
 // =============================================================================
