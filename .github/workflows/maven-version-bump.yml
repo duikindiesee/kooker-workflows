@@ -67,6 +67,11 @@ on:
         required: false
         type: string
         default: '25'
+      release-mode:
+        description: "Release orchestration mode: 'legacy-auto-bump' (default, preserves unmigrated external callers) or 'explicit-declaration' (disables automatic bump commits, PRs, approvals, merges, and releases on main pushes)."
+        required: false
+        type: string
+        default: 'legacy-auto-bump'
 
     outputs:
       new-version:
@@ -97,12 +102,20 @@ jobs:
         shell: bash
         env:
           INPUT_JAVA_VERSION: ${{ inputs.java-version }}
+          INPUT_RELEASE_MODE: ${{ inputs.release-mode }}
         run: |
           set -euo pipefail
           if [[ ! "$INPUT_JAVA_VERSION" =~ ^[1-9][0-9]*$ ]]; then
             echo "::error::java-version must be a positive integer, got '$INPUT_JAVA_VERSION'."
             exit 1
           fi
+          case "${INPUT_RELEASE_MODE:-legacy-auto-bump}" in
+            legacy-auto-bump|explicit-declaration) ;;
+            *)
+              echo "::error::Invalid release-mode '$INPUT_RELEASE_MODE' (expected 'legacy-auto-bump' or 'explicit-declaration')."
+              exit 1
+              ;;
+          esac
 
       - name: Checkout (full history for push)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -127,6 +140,7 @@ jobs:
         id: bump
         shell: bash
         env:
+          RELEASE_MODE: ${{ inputs.release-mode }}
           COMMIT_MSG: ${{ github.event.head_commit.message }}
           GITHUB_ACTOR: ${{ github.actor }}
           GITHUB_TOKEN: ${{ secrets.MAVEN_PUBLISH_TOKEN }}
@@ -142,6 +156,24 @@ jobs:
               exit 1
             fi
           }
+
+          RELEASE_MODE="${RELEASE_MODE:-legacy-auto-bump}"
+          case "$RELEASE_MODE" in
+            legacy-auto-bump|explicit-declaration) ;;
+            *)
+              echo "::error::Invalid release-mode '${RELEASE_MODE}' (expected 'legacy-auto-bump' or 'explicit-declaration')." >&2
+              exit 1
+              ;;
+          esac
+          if [ "$RELEASE_MODE" = "explicit-declaration" ]; then
+            echo "release-mode=explicit-declaration — skipping automatic Maven version bump, PR, approval, merge, and release creation."
+            RAW="$(mvn help:evaluate -Dexpression=project.version -q -DforceStdout 2>/dev/null | tail -1)"
+            CURRENT="${RAW%-SNAPSHOT}"
+            validate_semver "$CURRENT"
+            echo "new-version=${CURRENT}" >> "$GITHUB_OUTPUT"
+            echo "bumped=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
           # ──────────────────────────────────────────────────────────────────
           # LOOP GUARD

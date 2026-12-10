@@ -15,7 +15,7 @@ const workflowFiles = fs.readdirSync(WORKFLOWS_DIR)
   .filter(f => f.endsWith('.yml') || f.endsWith('.yaml'))
   .sort();
 
-assert.equal(workflowFiles.length, 14, `Expected 14 workflows, found ${workflowFiles.length}: ${workflowFiles.join(', ')}`);
+assert.equal(workflowFiles.length, 16, `Expected 16 workflows, found ${workflowFiles.length}: ${workflowFiles.join(', ')}`);
 
 const UNTRUSTED_EXPR_RE = /\$\{\{\s*(inputs\.|steps\.[^}]*\.outputs\.|needs\.[^}]*\.outputs\.|github\.event\.|github\.head_ref|github\.ref_name)/;
 const SHA_PIN_RE = /^[^@]+@[0-9a-f]{40}$/;

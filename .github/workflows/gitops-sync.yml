@@ -35,6 +35,71 @@ on:
         required: false
         type: string
         default: 'main'
+      release-mode:
+        description: "Release orchestration mode: 'legacy-auto-bump' (default, preserves unmigrated external callers) or 'explicit-declaration' (verifies OCI labels/platform digests and dispatches kooker.release-declaration/v1 to kooker-infra aggregate reconciler)."
+        required: false
+        type: string
+        default: 'legacy-auto-bump'
+      environment:
+        description: "Target release environment ('kooker1-develop' or 'kooker2-devmain') when release-mode is 'explicit-declaration'."
+        required: false
+        type: string
+        default: 'kooker1-develop'
+      app:
+        description: "Logical application name (defaults to basename of kustomize_path) when release-mode is 'explicit-declaration'."
+        required: false
+        type: string
+        default: ''
+      source_sha:
+        description: "Reviewed 40-hex source commit SHA required when release-mode is 'explicit-declaration'."
+        required: false
+        type: string
+        default: ''
+      platform_digests:
+        description: "Optional JSON object mapping '<os>/<arch>' to 'sha256:<64-hex>' to enforce against registry inspection."
+        required: false
+        type: string
+        default: ''
+      dependencies:
+        description: "JSON array of { app, min_version, paired_atomic? } dependencies for explicit-declaration mode."
+        required: false
+        type: string
+        default: '[]'
+      required_checks_passed:
+        description: "Whether all required CI checks passed (must be true in explicit-declaration mode)."
+        required: false
+        type: boolean
+        default: true
+      skipped_required_checks:
+        description: "JSON array of skipped required checks (must be '[]' in explicit-declaration mode)."
+        required: false
+        type: string
+        default: '[]'
+      release_declaration_json:
+        description: "Optional pre-built kooker.release-declaration/v1 JSON record (validated strictly against inputs and registry)."
+        required: false
+        type: string
+        default: ''
+      dispatch_mode:
+        description: "Aggregate reconciler dispatch mechanism ('repository_dispatch' or 'workflow_dispatch') in explicit-declaration mode."
+        required: false
+        type: string
+        default: 'repository_dispatch'
+      infra_repository:
+        description: "Target infrastructure repository for aggregate reconciler dispatch."
+        required: false
+        type: string
+        default: 'duikindiesee/kooker-infra'
+    outputs:
+      release_mode:
+        description: "Effective release mode ('legacy-auto-bump' or 'explicit-declaration')"
+        value: ${{ inputs['release-mode'] }}
+      dispatched:
+        description: "'true' if an explicit kooker.release-declaration/v1 record was dispatched"
+        value: ${{ jobs['dispatch-declaration'].outputs.dispatched || 'false' }}
+      declaration_sha256:
+        description: "SHA-256 of canonical kooker.release-declaration/v1 payload when dispatched"
+        value: ${{ jobs['dispatch-declaration'].outputs.declaration_sha256 || '' }}
 
 permissions: {}
 
@@ -43,6 +108,7 @@ env:
 
 jobs:
   sync:
+    if: inputs['release-mode'] != 'explicit-declaration'
     permissions:
       contents: read
     runs-on: [self-hosted, Linux, X64, kooker1-org, docker]
@@ -57,8 +123,14 @@ jobs:
           CALLER_REPO: ${{ github.repository }}
           KUSTOMIZE_PATH: ${{ inputs.kustomize_path }}
           TARGET_BRANCH: ${{ inputs.target_branch }}
+          RELEASE_MODE: ${{ inputs['release-mode'] }}
         run: |
           set -euo pipefail
+          RELEASE_MODE="${RELEASE_MODE:-legacy-auto-bump}"
+          if [ "$RELEASE_MODE" != "legacy-auto-bump" ]; then
+            echo "::error::Invalid release-mode '$RELEASE_MODE' (expected 'legacy-auto-bump' or 'explicit-declaration')"
+            exit 1
+          fi
           if [[ ! "$IMAGE_NAME" =~ ^ghcr\.io/[a-z0-9_.-]+/[a-z0-9_./-]+$ ]]; then
             echo "::error::image_name must be a lowercase ghcr.io image path"
             exit 1
@@ -678,3 +750,258 @@ jobs:
           done
           echo "::error::Could not merge deploy PR after 3 attempts: $PR_URL"
           exit 1
+
+  dispatch-declaration:
+    if: inputs['release-mode'] == 'explicit-declaration'
+    permissions:
+      contents: read
+    runs-on: [self-hosted, Linux, X64, kooker1-org, docker]
+    outputs:
+      dispatched: ${{ steps.dispatch.outputs.dispatched }}
+      declaration_sha256: ${{ steps.dispatch.outputs.declaration_sha256 }}
+    steps:
+      - name: Validate explicit release declaration inputs
+        id: validate
+        shell: bash
+        env:
+          IMAGE_NAME: ${{ inputs.image_name }}
+          NEW_TAG: ${{ inputs.new_tag }}
+          NEW_DIGEST: ${{ inputs.new_digest }}
+          KUSTOMIZE_PATH: ${{ inputs.kustomize_path }}
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          APP_NAME: ${{ inputs.app }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          REQUIRED_CHECKS_PASSED: ${{ inputs.required_checks_passed }}
+          SKIPPED_REQUIRED_CHECKS: ${{ inputs.skipped_required_checks }}
+          DISPATCH_MODE: ${{ inputs.dispatch_mode }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$IMAGE_NAME" =~ ^ghcr\.io/duikindiesee/[a-z0-9._/-]+$ ]]; then
+            echo "::error::image_name must be a lowercase ghcr.io/duikindiesee/* path, got '$IMAGE_NAME'"
+            exit 1
+          fi
+          if [[ ! "$NEW_TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::explicit-declaration requires SemVer new_tag (MAJOR.MINOR.PATCH), got '$NEW_TAG'"
+            exit 1
+          fi
+          if [[ ! "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]; then
+            echo "::error::explicit-declaration requires 40-char lowercase hex source_sha, got '$SOURCE_SHA'"
+            exit 1
+          fi
+          if [[ ! "$NEW_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::explicit-declaration requires canonical manifest digest new_digest (sha256:64hex), got '$NEW_DIGEST'"
+            exit 1
+          fi
+          if [[ ! "$KUSTOMIZE_PATH" =~ ^manifests/overlays/(develop|kooker2)/[a-z0-9-]+$ ]]; then
+            echo "::error::kustomize_path must match manifests/overlays/(develop|kooker2)/<app>, got '$KUSTOMIZE_PATH'"
+            exit 1
+          fi
+          case "$ENVIRONMENT" in
+            kooker1-develop)
+              if [[ "$KUSTOMIZE_PATH" != manifests/overlays/develop/* ]]; then
+                echo "::error::environment '$ENVIRONMENT' requires manifests/overlays/develop/* kustomize_path"
+                exit 1
+              fi
+              ;;
+            kooker2-devmain)
+              if [[ "$KUSTOMIZE_PATH" != manifests/overlays/kooker2/* ]]; then
+                echo "::error::environment '$ENVIRONMENT' requires manifests/overlays/kooker2/* kustomize_path"
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error::Invalid environment '$ENVIRONMENT' (expected 'kooker1-develop' or 'kooker2-devmain')"
+              exit 1
+              ;;
+          esac
+          EFFECTIVE_APP="${APP_NAME:-${KUSTOMIZE_PATH##*/}}"
+          if [[ ! "$EFFECTIVE_APP" =~ ^[a-z0-9-]+$ ]]; then
+            echo "::error::Invalid app name '$EFFECTIVE_APP'"
+            exit 1
+          fi
+          if [ "$REQUIRED_CHECKS_PASSED" != "true" ]; then
+            echo "::error::Refusing explicit release declaration because required_checks_passed is not true"
+            exit 1
+          fi
+          if [ "${SKIPPED_REQUIRED_CHECKS:-[]}" != "[]" ]; then
+            echo "::error::Refusing explicit release declaration with skipped_required_checks: $SKIPPED_REQUIRED_CHECKS"
+            exit 1
+          fi
+          if [ "$DISPATCH_MODE" != "repository_dispatch" ] && [ "$DISPATCH_MODE" != "workflow_dispatch" ]; then
+            echo "::error::Invalid dispatch_mode '$DISPATCH_MODE'"
+            exit 1
+          fi
+          echo "app=$EFFECTIVE_APP" >> "$GITHUB_OUTPUT"
+          echo "reference=${IMAGE_NAME}:${NEW_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Validate shared workflow helper identity
+        shell: bash
+        env:
+          WORKFLOW_REF: ${{ job.workflow_ref }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          EXPECTED_REPO="duikindiesee/kooker-workflows"
+          EXPECTED_PATH=".github/workflows/gitops-sync.yml"
+          REF_WITHOUT_AT="${WORKFLOW_REF%@*}"
+          if [ -z "$WORKFLOW_REF" ] || [ "$REF_WITHOUT_AT" = "$WORKFLOW_REF" ]; then
+            echo "::error::Invalid reusable workflow ref: '$WORKFLOW_REF'. Fails closed."
+            exit 1
+          fi
+          WORKFLOW_REPO="$(printf '%s' "$REF_WITHOUT_AT" | cut -d/ -f1-2)"
+          WORKFLOW_PATH="${REF_WITHOUT_AT#"$WORKFLOW_REPO"/}"
+          if [ "$WORKFLOW_REPO" != "$EXPECTED_REPO" ] || [ "$WORKFLOW_PATH" != "$EXPECTED_PATH" ]; then
+            echo "::error::Unexpected reusable workflow identity '$WORKFLOW_REPO / $WORKFLOW_PATH'. Fails closed."
+            exit 1
+          fi
+          if [[ ! "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid reusable workflow SHA: '$WORKFLOW_SHA'. Fails closed."
+            exit 1
+          fi
+
+      - name: Checkout shared workflow helper
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: duikindiesee/kooker-workflows
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+          path: .shared-workflows
+          sparse-checkout: |
+            scripts
+            tests/package.json
+            tests/package-lock.json
+          sparse-checkout-cone-mode: false
+
+      - name: Verify checked-out helper source HEAD
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ ! -d ".shared-workflows/.git" ] && [ ! -f ".shared-workflows/.git" ]; then
+            echo "::error::Shared workflow helper checkout missing .git directory. Fails closed."
+            exit 1
+          fi
+          ACTUAL_HEAD="$(git -C .shared-workflows rev-parse HEAD)"
+          if [ "$ACTUAL_HEAD" != "$EXPECTED_SHA" ]; then
+            echo "::error::Shared workflow helper HEAD mismatch: expected '$EXPECTED_SHA', got '$ACTUAL_HEAD'. Fails closed."
+            exit 1
+          fi
+
+      - name: Set up Node.js for explicit declaration
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+
+      - name: Install pinned parser dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci --prefix .shared-workflows/tests --ignore-scripts
+
+      - name: Authenticate to GHCR for release proof
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.MAVEN_PUBLISH_TOKEN }}
+
+      - name: Set up Buildx for registry inspection
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Verify OCI image labels, manifest digest, and platform digests
+        id: oci
+        shell: bash
+        env:
+          IMAGE_REFERENCE: ${{ steps.validate.outputs.reference }}
+          IMAGE_NAME: ${{ inputs.image_name }}
+          IMAGE_TAG: ${{ inputs.new_tag }}
+          EXPECTED_DIGEST: ${{ inputs.new_digest }}
+          EXPECTED_PLATFORM_DIGESTS: ${{ inputs.platform_digests }}
+          EXPECTED_SOURCE_SHA: ${{ inputs.source_sha }}
+          EXPECTED_VERSION: ${{ inputs.new_tag }}
+          REQUIRE_OCI_LABELS: 'true'
+        run: |
+          set -euo pipefail
+          TMP_INSPECT_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/gitops-oci-XXXXXX")"
+          trap 'rm -rf "$TMP_INSPECT_DIR"' EXIT
+          STDOUT_FILE="$TMP_INSPECT_DIR/inspect.json"
+          STDERR_FILE="$TMP_INSPECT_DIR/inspect.err"
+
+          kill_tree() {
+            local p="$1"
+            if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+              local cpids
+              cpids=$(pgrep -P "$p" 2>/dev/null || true)
+              for c in $cpids; do
+                kill_tree "$c"
+              done
+              kill -9 "$p" 2>/dev/null || true
+              wait "$p" 2>/dev/null || true
+            fi
+          }
+
+          set +e
+          docker buildx imagetools inspect --format '{{json .}}' "$IMAGE_REFERENCE" > "$STDOUT_FILE" 2> "$STDERR_FILE" &
+          PID=$!
+          MONITOR_RESULT=$(node -e '
+            const fs = require("node:fs");
+            const pid = parseInt(process.argv[1], 10);
+            const stdoutFile = process.argv[2];
+            const stderrFile = process.argv[3];
+            const start = process.hrtime.bigint();
+            const timeoutNs = BigInt(30 * 1e9);
+            const checkSize = (f) => { try { return fs.statSync(f).size; } catch { return 0; } };
+            const isAlive = (p) => { try { process.kill(p, 0); return true; } catch { return false; } };
+            let reason = "COMPLETED";
+            while (isAlive(pid)) {
+              if (process.hrtime.bigint() - start >= timeoutNs) { reason = "TIMEOUT"; break; }
+              if (checkSize(stdoutFile) > 262144) { reason = "STDOUT_CAP"; break; }
+              if (checkSize(stderrFile) > 16384) { reason = "STDERR_CAP"; break; }
+              Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+            }
+            process.stdout.write(reason);
+          ' "$PID" "$STDOUT_FILE" "$STDERR_FILE")
+          set -e
+
+          if [ "$MONITOR_RESULT" != "COMPLETED" ]; then
+            kill_tree "$PID"
+            echo "::error::OCI inspection aborted with status: $MONITOR_RESULT"
+            exit 1
+          fi
+          wait "$PID"
+
+          INSPECT_JSON_FILE="$STDOUT_FILE" node .shared-workflows/scripts/verify-oci-image.mjs
+
+      - name: Dispatch kooker.release-declaration/v1 to kooker-infra
+        id: dispatch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.MAVEN_PUBLISH_TOKEN }}
+          CALLER_REPO: ${{ github.repository }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          APP_NAME: ${{ steps.validate.outputs.app }}
+          IMAGE_NAME: ${{ inputs.image_name }}
+          NEW_TAG: ${{ inputs.new_tag }}
+          NEW_DIGEST: ${{ inputs.new_digest }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          KUSTOMIZE_PATH: ${{ inputs.kustomize_path }}
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+          RUN_ID: ${{ github.run_id }}
+          WORKFLOW_REF: ${{ job.workflow_ref }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+          VERIFIED_MANIFEST_DIGEST: ${{ steps.oci.outputs.manifest_digest }}
+          VERIFIED_PLATFORM_DIGESTS: ${{ steps.oci.outputs.platform_digests }}
+          VERIFIED_OCI_REVISION: ${{ steps.oci.outputs.oci_revision }}
+          VERIFIED_OCI_VERSION: ${{ steps.oci.outputs.oci_version }}
+          REQUIRED_CHECKS_PASSED: ${{ inputs.required_checks_passed }}
+          SKIPPED_REQUIRED_CHECKS: ${{ inputs.skipped_required_checks }}
+          DEPENDENCIES_JSON: ${{ inputs.dependencies }}
+          RELEASE_DECLARATION_JSON: ${{ inputs.release_declaration_json }}
+          DISPATCH_MODE: ${{ inputs.dispatch_mode }}
+          INFRA_REPOSITORY: ${{ inputs.infra_repository }}
+        run: |
+          set -euo pipefail
+          node .shared-workflows/scripts/dispatch-release-declaration.mjs

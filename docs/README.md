@@ -14,3 +14,4 @@ This directory contains the security architecture, numbered contract specificati
   - [002 — Swagger & Compliance Gates](specs/002-swagger-and-compliance-gates.md)
   - [003 — Release & GitOps Sync Contract](specs/003-release-and-gitops-sync-contract.md)
   - [004 — Documentation, Mermaid & Public-Safety Lint Contract](specs/004-documentation-and-safety-lint-contract.md)
+  - [005 — Explicit Release Declaration & OCI Verification Contract](specs/005-explicit-release-declaration-contract.md)

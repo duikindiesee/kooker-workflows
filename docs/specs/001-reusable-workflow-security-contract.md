@@ -1,7 +1,7 @@
 # Specification 001 — Reusable Workflow Security Contract
 
 **Status:** ACTIVE  
-**Scope:** All 14 workflows in `.github/workflows/*.yml`, `.github/actionlint.yaml`, `.gitattributes`, and self-tests (`tests/check-workflow-security.test.cjs`).
+**Scope:** All 16 workflows in `.github/workflows/*.yml`, `.github/actionlint.yaml`, `.gitattributes`, and self-tests (`tests/check-workflow-security.test.cjs`).
 
 ## 1. Least-Privilege Token Permissions
 - Every workflow MUST declare `permissions: {}` at top level so unprivileged defaults apply across all jobs.
