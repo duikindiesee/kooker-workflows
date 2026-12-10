@@ -20,6 +20,11 @@ on:
         required: false
         type: string
         default: 'false'
+      release-mode:
+        description: "Release orchestration mode: 'legacy-auto-bump' (default, preserves unmigrated external callers) or 'explicit-declaration' (disables automatic tag and GitHub Release creation)."
+        required: false
+        type: string
+        default: 'legacy-auto-bump'
     outputs:
       version:
         description: "The newly created version tag (e.g. v1.2.3)"
@@ -59,8 +64,22 @@ jobs:
         shell: bash
         env:
           HAS_DB_CHANGES: ${{ inputs.has-db-changes }}
+          RELEASE_MODE: ${{ inputs.release-mode }}
         run: |
           set -euo pipefail
+          RELEASE_MODE="${RELEASE_MODE:-legacy-auto-bump}"
+          case "$RELEASE_MODE" in
+            legacy-auto-bump|explicit-declaration) ;;
+            *)
+              echo "::error::Invalid release-mode '${RELEASE_MODE}' (expected 'legacy-auto-bump' or 'explicit-declaration')." >&2
+              exit 1
+              ;;
+          esac
+          if [ "$RELEASE_MODE" = "explicit-declaration" ]; then
+            echo "release-mode=explicit-declaration — skipping automatic tag and release creation."
+            echo "tag=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           case "${HAS_DB_CHANGES:-false}" in
             true|false) ;;
             *)
@@ -103,6 +122,7 @@ jobs:
           echo "tag=$NEXT" >> "$GITHUB_OUTPUT"
 
       - name: Create and push tag
+        if: inputs['release-mode'] != 'explicit-declaration'
         shell: bash
         env:
           TAG: ${{ steps.compute.outputs.tag }}
@@ -134,6 +154,7 @@ jobs:
           echo "Tagged: $TAG"
 
       - name: Create GitHub Release
+        if: inputs['release-mode'] != 'explicit-declaration'
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
         with:
           tag_name: ${{ steps.compute.outputs.tag }}

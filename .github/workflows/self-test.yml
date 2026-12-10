@@ -138,6 +138,18 @@ jobs:
           set -euo pipefail
           node tests/check-docs-lint.test.cjs
 
+      - name: Explicit release-mode opt-in & declaration dispatch suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          node tests/check-explicit-release-opt-in.test.cjs
+
+      - name: GHCR image, OCI label, and platform-digest verification fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          node tests/check-verify-ghcr-image.test.cjs
+
       - name: Repo-wide workflow static security & public-safety gate
         shell: bash
         run: |

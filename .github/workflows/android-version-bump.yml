@@ -59,6 +59,11 @@ on:
           Example: 'sportifine', 'sprout', 'otto'
         required: true
         type: string
+      release-mode:
+        description: "Release orchestration mode: 'legacy-auto-bump' (default, preserves unmigrated external callers) or 'explicit-declaration' (disables automatic bump commits and pushes on main pushes)."
+        required: false
+        type: string
+        default: 'legacy-auto-bump'
 
     outputs:
       new-version:
@@ -102,6 +107,7 @@ jobs:
         shell: bash
         env:
           APP_DIR: ${{ inputs.app-dir }}
+          RELEASE_MODE: ${{ inputs.release-mode }}
           COMMIT_MSG: ${{ github.event.head_commit.message }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -141,6 +147,24 @@ jobs:
           MAJOR="$(printf '%s\n' "$CURRENT" | cut -d. -f1)"
           MINOR="$(printf '%s\n' "$CURRENT" | cut -d. -f2)"
           PATCH="$(printf '%s\n' "$CURRENT" | cut -d. -f3)"
+
+          RELEASE_MODE="${RELEASE_MODE:-legacy-auto-bump}"
+          case "$RELEASE_MODE" in
+            legacy-auto-bump|explicit-declaration) ;;
+            *)
+              echo "::error::Invalid release-mode '${RELEASE_MODE}' (expected 'legacy-auto-bump' or 'explicit-declaration')." >&2
+              exit 1
+              ;;
+          esac
+          if [ "$RELEASE_MODE" = "explicit-declaration" ]; then
+            echo "release-mode=explicit-declaration — skipping automatic Android version bump commit and push."
+            {
+              echo "new-version=${CURRENT}"
+              echo "new-version-code=$(( MAJOR * 100 + MINOR * 10 + PATCH ))"
+              echo "bumped=false"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
           # ──────────────────────────────────────────────────────────────────
           # LOOP GUARD

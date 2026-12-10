@@ -1,0 +1,249 @@
+# =============================================================================
+# verify-ghcr-image.yml
+# =============================================================================
+# PURPOSE
+#   Reusable gate verifying that an immutable OCI image tag exists in GHCR,
+#   matches expected manifest_digest and platform_digests (single-platform or
+#   multi-arch OCI index), and carries matching org.opencontainers.image.revision
+#   and org.opencontainers.image.version labels.
+#
+# REQUIRED SECRETS
+#   MAVEN_PUBLISH_TOKEN — token with read access to GHCR for the calling repo.
+# =============================================================================
+
+name: Verify GHCR Image Published
+
+on:
+  workflow_call:
+    inputs:
+      image_name:
+        description: 'The base image name (e.g. ghcr.io/org/repo)'
+        required: true
+        type: string
+      tag:
+        description: 'The exact tag that must exist in the registry'
+        required: true
+        type: string
+      expected_digest:
+        description: 'Optional expected canonical root manifest digest (sha256:64hex)'
+        required: false
+        type: string
+        default: ''
+      expected_platform_digests:
+        description: 'Optional JSON map of <os>/<arch> to sha256:64hex platform descriptor digests'
+        required: false
+        type: string
+        default: ''
+      expected_source_sha:
+        description: 'Optional 40-hex commit SHA expected in org.opencontainers.image.revision'
+        required: false
+        type: string
+        default: ''
+      expected_version:
+        description: 'Optional SemVer expected in org.opencontainers.image.version'
+        required: false
+        type: string
+        default: ''
+      require_oci_labels:
+        description: 'When true, fail closed if org.opencontainers.image.revision/version labels are absent'
+        required: false
+        type: boolean
+        default: false
+    outputs:
+      manifest_digest:
+        description: 'Verified canonical root manifest digest'
+        value: ${{ jobs.verify.outputs.manifest_digest }}
+      platform_digests:
+        description: 'Verified JSON map of <os>/<arch> to sha256:64hex digests'
+        value: ${{ jobs.verify.outputs.platform_digests }}
+      oci_revision:
+        description: 'Verified org.opencontainers.image.revision label value'
+        value: ${{ jobs.verify.outputs.oci_revision }}
+      oci_version:
+        description: 'Verified org.opencontainers.image.version label value'
+        value: ${{ jobs.verify.outputs.oci_version }}
+
+permissions: {}
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  verify:
+    permissions:
+      contents: read
+    runs-on: [self-hosted, Linux, X64, kooker1-org, docker]
+    outputs:
+      manifest_digest: ${{ steps.inspect.outputs.manifest_digest }}
+      platform_digests: ${{ steps.inspect.outputs.platform_digests }}
+      oci_revision: ${{ steps.inspect.outputs.oci_revision }}
+      oci_version: ${{ steps.inspect.outputs.oci_version }}
+    steps:
+      - name: Validate the immutable image reference
+        id: image
+        shell: bash
+        env:
+          IMAGE_NAME: ${{ inputs.image_name }}
+          TAG: ${{ inputs.tag }}
+          EXPECTED_DIGEST: ${{ inputs.expected_digest }}
+          EXPECTED_SOURCE_SHA: ${{ inputs.expected_source_sha }}
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$TAG" ]]; then
+            echo "::error::tag is empty — the caller's build job produced no version to verify."
+            exit 1
+          fi
+          if [[ ! "$IMAGE_NAME" =~ ^ghcr\.io/[a-z0-9_.-]+/[a-z0-9_./-]+$ ]]; then
+            echo "::error::image_name must be a lowercase ghcr.io image path"
+            exit 1
+          fi
+          if [[ ! "$TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "::error::tag is not a valid OCI tag"
+            exit 1
+          fi
+          if [[ -n "$EXPECTED_DIGEST" ]] && [[ ! "$EXPECTED_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::expected_digest must match sha256:<64-hex>"
+            exit 1
+          fi
+          if [[ -n "$EXPECTED_SOURCE_SHA" ]] && [[ ! "$EXPECTED_SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]; then
+            echo "::error::expected_source_sha must be 40 lowercase hex characters"
+            exit 1
+          fi
+          if [[ -n "$EXPECTED_VERSION" ]] && [[ ! "$EXPECTED_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::expected_version must match MAJOR.MINOR.PATCH"
+            exit 1
+          fi
+          echo "reference=${IMAGE_NAME}:${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Validate shared workflow helper identity
+        shell: bash
+        env:
+          WORKFLOW_REF: ${{ job.workflow_ref }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          EXPECTED_REPO="duikindiesee/kooker-workflows"
+          EXPECTED_PATH=".github/workflows/verify-ghcr-image.yml"
+          REF_WITHOUT_AT="${WORKFLOW_REF%@*}"
+          if [ -z "$WORKFLOW_REF" ] || [ "$REF_WITHOUT_AT" = "$WORKFLOW_REF" ]; then
+            echo "::error::Invalid reusable workflow ref: '$WORKFLOW_REF'. Fails closed."
+            exit 1
+          fi
+          WORKFLOW_REPO="$(printf '%s' "$REF_WITHOUT_AT" | cut -d/ -f1-2)"
+          WORKFLOW_PATH="${REF_WITHOUT_AT#"$WORKFLOW_REPO"/}"
+          if [ "$WORKFLOW_REPO" != "$EXPECTED_REPO" ] || [ "$WORKFLOW_PATH" != "$EXPECTED_PATH" ]; then
+            echo "::error::Invalid reusable workflow identity '$WORKFLOW_REPO / $WORKFLOW_PATH'. Fails closed."
+            exit 1
+          fi
+          if [[ ! "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid reusable workflow SHA: '$WORKFLOW_SHA'. Fails closed."
+            exit 1
+          fi
+
+      - name: Checkout shared workflow helper
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: duikindiesee/kooker-workflows
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+          path: .shared-workflows
+          sparse-checkout: |
+            scripts
+          sparse-checkout-cone-mode: false
+
+      - name: Verify checked-out helper source HEAD
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ ! -d ".shared-workflows/.git" ] && [ ! -f ".shared-workflows/.git" ]; then
+            echo "::error::Shared workflow helper checkout missing .git directory. Fails closed."
+            exit 1
+          fi
+          ACTUAL_HEAD="$(git -C .shared-workflows rev-parse HEAD)"
+          if [ "$ACTUAL_HEAD" != "$EXPECTED_SHA" ]; then
+            echo "::error::Shared workflow helper HEAD mismatch: expected '$EXPECTED_SHA', got '$ACTUAL_HEAD'. Fails closed."
+            exit 1
+          fi
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+
+      - name: Authenticate to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.MAVEN_PUBLISH_TOKEN }}
+
+      - name: Set up Buildx for registry inspection
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Prove the exact tag, labels, and platform digests in the registry
+        id: inspect
+        shell: bash
+        env:
+          IMAGE_REFERENCE: ${{ steps.image.outputs.reference }}
+          IMAGE_NAME: ${{ inputs.image_name }}
+          IMAGE_TAG: ${{ inputs.tag }}
+          EXPECTED_DIGEST: ${{ inputs.expected_digest }}
+          EXPECTED_PLATFORM_DIGESTS: ${{ inputs.expected_platform_digests }}
+          EXPECTED_SOURCE_SHA: ${{ inputs.expected_source_sha }}
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+          REQUIRE_OCI_LABELS: ${{ inputs.require_oci_labels }}
+        run: |
+          set -euo pipefail
+          TMP_INSPECT_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/verify-ghcr-XXXXXX")"
+          trap 'rm -rf "$TMP_INSPECT_DIR"' EXIT
+          STDOUT_FILE="$TMP_INSPECT_DIR/inspect.json"
+          STDERR_FILE="$TMP_INSPECT_DIR/inspect.err"
+
+          kill_tree() {
+            local p="$1"
+            if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+              local cpids
+              cpids=$(pgrep -P "$p" 2>/dev/null || true)
+              for c in $cpids; do
+                kill_tree "$c"
+              done
+              kill -9 "$p" 2>/dev/null || true
+              wait "$p" 2>/dev/null || true
+            fi
+          }
+
+          set +e
+          docker buildx imagetools inspect --format '{{json .}}' "$IMAGE_REFERENCE" > "$STDOUT_FILE" 2> "$STDERR_FILE" &
+          PID=$!
+          MONITOR_RESULT=$(node -e '
+            const fs = require("node:fs");
+            const pid = parseInt(process.argv[1], 10);
+            const stdoutFile = process.argv[2];
+            const stderrFile = process.argv[3];
+            const start = process.hrtime.bigint();
+            const timeoutNs = BigInt(30 * 1e9);
+            const checkSize = (f) => { try { return fs.statSync(f).size; } catch { return 0; } };
+            const isAlive = (p) => { try { process.kill(p, 0); return true; } catch { return false; } };
+            let reason = "COMPLETED";
+            while (isAlive(pid)) {
+              if (process.hrtime.bigint() - start >= timeoutNs) { reason = "TIMEOUT"; break; }
+              if (checkSize(stdoutFile) > 262144) { reason = "STDOUT_CAP"; break; }
+              if (checkSize(stderrFile) > 16384) { reason = "STDERR_CAP"; break; }
+              Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+            }
+            process.stdout.write(reason);
+          ' "$PID" "$STDOUT_FILE" "$STDERR_FILE")
+          set -e
+
+          if [ "$MONITOR_RESULT" != "COMPLETED" ]; then
+            kill_tree "$PID"
+            echo "::error::Registry inspection aborted with status: $MONITOR_RESULT"
+            exit 1
+          fi
+          wait "$PID"
+
+          INSPECT_JSON_FILE="$STDOUT_FILE" node .shared-workflows/scripts/verify-oci-image.mjs
+          echo "Verified published image ${IMAGE_REFERENCE}."

@@ -59,6 +59,11 @@ on:
         required: false
         type: boolean
         default: true
+      release-mode:
+        description: "Release orchestration mode: 'legacy-auto-bump' (default, preserves unmigrated external callers) or 'explicit-declaration' (disables automatic bump commits, PRs, approvals, merges, and releases on main pushes)."
+        required: false
+        type: string
+        default: 'legacy-auto-bump'
     outputs:
       new-version:
         description: "The package.json version after the bump (or unchanged if skipped)"
@@ -113,6 +118,23 @@ jobs:
               exit 1
             fi
           }
+
+          RELEASE_MODE="${RELEASE_MODE:-legacy-auto-bump}"
+          case "$RELEASE_MODE" in
+            legacy-auto-bump|explicit-declaration) ;;
+            *)
+              echo "::error::Invalid release-mode '${RELEASE_MODE}' (expected 'legacy-auto-bump' or 'explicit-declaration')." >&2
+              exit 1
+              ;;
+          esac
+          if [ "$RELEASE_MODE" = "explicit-declaration" ]; then
+            echo "release-mode=explicit-declaration — skipping automatic version bump, PR, approval, merge, and release creation."
+            CURRENT="$(node -p "require('./package.json').version")"
+            validate_semver "$CURRENT"
+            echo "new-version=${CURRENT}" >> "$GITHUB_OUTPUT"
+            echo "bumped=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
           # ──────────────────────────────────────────────────────────────────
           # LOOP GUARD
@@ -237,6 +259,7 @@ jobs:
           echo "new-version=${NEW_VERSION}" >> "$GITHUB_OUTPUT"
           echo "bumped=true" >> "$GITHUB_OUTPUT"
         env:
+          RELEASE_MODE: ${{ inputs.release-mode }}
           COMMIT_MSG: ${{ github.event.head_commit.message }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
