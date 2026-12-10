@@ -1,6 +1,6 @@
 # Specification 005 — Explicit Release Declaration & OCI Verification Contract
 
-**Status:** ACTIVE  
+**Status:** ACTIVE
 **Scope:** `gitops-sync.yml` (`release-mode: 'explicit-declaration'`), `verify-ghcr-image.yml`, `verify-ghcr-image-fixtures.yml`, `scripts/verify-source-checkout.sh`, `scripts/lib/oci-verify.js`, `scripts/verify-oci-image.mjs`, `scripts/lib/release-declaration.js`, `scripts/dispatch-release-declaration.mjs`.
 
 ## 1. Immutable Source & Build Verification
